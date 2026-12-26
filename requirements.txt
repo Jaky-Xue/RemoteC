@@ -1,0 +1,14 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+av>=14.0.0
+dxcam-cpp>=0.2.5
+simplejpeg>=1.10.1
+mss>=9.0.1
+pillow>=10.4.0
+numpy>=2.0.0
+cryptography>=43.0.0
+qrcode>=7.4.2
+python-multipart>=0.0.12
+pyaudiowpatch>=0.2.12.6
+pycaw>=20240210
+comtypes>=1.4.0

@@ -1,0 +1,18 @@
+{
+  "name": "RemoteC 远程控制",
+  "short_name": "RemoteC",
+  "description": "使用 iPad / iPhone 实时远程控制 Windows 电脑",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

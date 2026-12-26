@@ -1,0 +1,18 @@
+{
+  "host": "0.0.0.0",
+  "port": 8765,
+  "pin": "123456",
+  "token_ttl_hours": 72,
+  "https_enabled": false,
+  "tls_cert_path": "certs/server.crt",
+  "tls_key_path": "certs/server.key",
+  "default_fps": 60,
+  "default_quality": 86,
+  "default_max_width": 0,
+  "audio_enabled": true,
+  "allow_power_actions": true,
+  "allow_file_transfer": true,
+  "file_root": "",
+  "public_url": "",
+  "device_name": ""
+}
