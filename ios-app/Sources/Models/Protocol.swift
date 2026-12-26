@@ -3,14 +3,19 @@ import UIKit
 
 /// Binary protocol constants matching server/udp_streamer.py byte-for-byte.
 enum RCPacketType: UInt8 {
-    case videoConfig = 0x01
-    case videoSlice  = 0x02
-    case videoFrame  = 0x03
+    case videoConfig   = 0x01
+    case videoSlice    = 0x02
+    case videoFrame    = 0x03
+    case fecShard      = 0x04
 
     case hello         = 0x10
     case pong          = 0x11
     case requestIDR    = 0x12
     case switchMonitor = 0x13
+    case udpBind       = 0x14
+    case udpBound      = 0x15
+    case streamOptions = 0x16
+    case clientStats   = 0x17
 
     case mouseAbs      = 0x20
     case mouseButton   = 0x21
@@ -45,6 +50,21 @@ struct VideoConfigPacket {
     let width: UInt16
     let height: UInt16
     let parameterSets: [Data]
+}
+
+struct FECShardPacket {
+    let isKeyframe: Bool
+    let isHEVC: Bool
+    let frameId: UInt32
+    let shardIndex: Int
+    let dataShards: Int
+    let parityShards: Int
+    let width: UInt16
+    let height: UInt16
+    let originalLen: Int
+    let shardSize: Int
+    let ptsUs: UInt64
+    let payload: Data
 }
 
 struct VideoSliceHeader {
@@ -92,6 +112,64 @@ enum RCProtocol {
         data.appendLE(sessionId)
         data.append(monitor)
         return data
+    }
+
+    static func buildUDPBind(sessionId: UInt32) -> Data {
+        var data = Data(capacity: 5)
+        data.append(RCPacketType.udpBind.rawValue)
+        data.appendLE(sessionId)
+        return data
+    }
+
+    static func buildStreamOptions(sessionId: UInt32, transportPref: UInt8, fecPercent: UInt8, bitrateMbps: UInt8) -> Data {
+        var data = Data(capacity: 8)
+        data.append(RCPacketType.streamOptions.rawValue)
+        data.appendLE(sessionId)
+        data.append(transportPref)
+        data.append(fecPercent)
+        data.append(bitrateMbps)
+        return data
+    }
+
+    static func buildClientStats(sessionId: UInt32, recvFpsX10: UInt16, fecRecovered: UInt16, dropped: UInt16, rttMs: UInt16) -> Data {
+        var data = Data(capacity: 13)
+        data.append(RCPacketType.clientStats.rawValue)
+        data.appendLE(sessionId)
+        data.appendLE(recvFpsX10)
+        data.appendLE(fecRecovered)
+        data.appendLE(dropped)
+        data.appendLE(rttMs)
+        return data
+    }
+
+    static func parseFECShard(_ data: Data) -> FECShardPacket? {
+        guard data.count >= 27, data[0] == RCPacketType.fecShard.rawValue else { return nil }
+        let flags = data[1]
+        let frameId = data.readLE(UInt32.self, at: 2)
+        let shardIdx = Int(data[6])
+        let k = Int(data[7])
+        let m = Int(data[8])
+        let w = data.readLE(UInt16.self, at: 9)
+        let h = data.readLE(UInt16.self, at: 11)
+        let origLen = Int(data.readLE(UInt32.self, at: 13))
+        let shardSz = Int(data.readLE(UInt16.self, at: 17))
+        let ptsUs = data.readLE(UInt64.self, at: 19)
+        guard shardSz > 0, data.count >= 27 + shardSz else { return nil }
+        let payload = data.subdata(in: 27..<(27 + shardSz))
+        return FECShardPacket(
+            isKeyframe: (flags & 1) != 0,
+            isHEVC: (flags & 2) != 0,
+            frameId: frameId,
+            shardIndex: shardIdx,
+            dataShards: k,
+            parityShards: m,
+            width: w,
+            height: h,
+            originalLen: origLen,
+            shardSize: shardSz,
+            ptsUs: ptsUs,
+            payload: payload
+        )
     }
 
     static func buildMouseRel(sessionId: UInt32, dx: Float, dy: Float) -> Data {

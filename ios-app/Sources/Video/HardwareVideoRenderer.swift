@@ -63,12 +63,17 @@ final class HardwareVideoRenderer {
             }
 
             if self.displayLayer.status == .failed {
-                self.displayLayer.flush()
+                self.displayLayer.flushAndRemoveImage()
                 self.needsKeyframe = true
                 if !isKeyframe {
                     self.onNeedKeyframe?()
                     return
                 }
+            }
+
+            // Moonlight anti-lag queue guard: if VideoToolbox backpressures, flush & re-sync cleanly
+            if !self.displayLayer.isReadyForMoreMediaData && isKeyframe {
+                self.displayLayer.flush()
             }
 
             guard let sampleBuffer = self.makeSampleBuffer(data: data, formatDesc: desc, isKeyframe: isKeyframe) else {
@@ -83,7 +88,7 @@ final class HardwareVideoRenderer {
     func flushAndReset() {
         queue.async { [weak self] in
             guard let self else { return }
-            self.displayLayer.flush()
+            self.displayLayer.flushAndRemoveImage()
             self.needsKeyframe = true
         }
     }

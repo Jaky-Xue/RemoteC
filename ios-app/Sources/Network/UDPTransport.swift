@@ -2,9 +2,45 @@ import Foundation
 import Network
 import UIKit
 
-/// High-throughput zero-drop binary TCP_NODELAY 120FPS transport (port 8767).
-/// Uses a pipelined 256KB streaming chunk reader with an in-memory parse buffer
-/// (zero per-frame GCD hops!) feeding complete HEVC/H.264 frames directly into VideoToolbox.
+enum TransportPreference: Int, CaseIterable, Identifiable {
+    case autoUDPFEC = 0
+    case forceUDPFEC = 1
+    case forceTCP = 2
+
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .autoUDPFEC: return "UDP+FEC 电竞 (自动)"
+        case .forceUDPFEC: return "强制 UDP+FEC"
+        case .forceTCP: return "稳定 TCP"
+        }
+    }
+}
+
+enum NetworkHealthLevel: String {
+    case excellent = "极佳"
+    case good = "良好"
+    case congested = "波动"
+}
+
+private struct InFlightFECFrame {
+    let frameId: UInt32
+    let isKeyframe: Bool
+    let isHEVC: Bool
+    let dataCount: Int
+    let parityCount: Int
+    let width: UInt16
+    let height: UInt16
+    let originalLen: Int
+    let shardSize: Int
+    let ptsUs: UInt64
+    let createdAt: CFAbsoluteTime
+    var shards: [Int: Data]
+}
+
+/// Moonlight/Sunshine-grade Dual-Channel 120FPS Transport Engine:
+///   - Channel 1 (TCP 8767, TCP_NODELAY): Reliable control, instant input, VIDEO_CONFIG, ABR telemetry & fallback
+///   - Channel 2 (UDP 8766 + GF(256) Cauchy Reed-Solomon FEC): Zero HoL-blocking gaming video stream!
 final class UDPTransport: ObservableObject {
     @Published var isConnected = false
     @Published var fps: Int = 0
@@ -14,36 +50,56 @@ final class UDPTransport: ObservableObject {
     @Published var videoWidth: Int = 0
     @Published var videoHeight: Int = 0
     @Published var activeCodecLabel: String = "HEVC"
+    @Published var activeTransportLabel: String = "连接中"
+    @Published var fecRecoveredTotal: Int = 0
+    @Published var droppedFramesTotal: Int = 0
+    @Published var networkHealth: NetworkHealthLevel = .excellent
 
     let renderer = HardwareVideoRenderer()
 
     private let host: String
     private let tcpPort: UInt16
+    private let udpPort: UInt16
     private let sessionId: UInt32
     private var codec: VideoCodecChoice
     private var maxWidth: Int
     private var targetFPS: Int
     private var quality: Int
+    private var transportPref: TransportPreference = .autoUDPFEC
+    private var fecPercent: Int = 22
+    private var bitrateLimitMbps: Int = 0
 
-    private var connection: NWConnection?
+    private var tcpConn: NWConnection?
+    private var udpConn: NWConnection?
+    private var udpBound = false
+
     private let rxQueue = DispatchQueue(label: "remotec.native.rx", qos: .userInteractive)
     private let txQueue = DispatchQueue(label: "remotec.native.tx", qos: .userInteractive)
     private var heartbeatTimer: DispatchSourceTimer?
     private var statsTimer: DispatchSourceTimer?
     private var fgObserver: NSObjectProtocol?
 
-    // Streaming receive buffer (parsed in tight loop with O(1) read cursor)
+    // Streaming TCP receive buffer
     private var rxBuffer = Data()
     private var rxReadOffset = 0
+
+    // Sliding window FEC frame reassembler (Moonlight-style zero-stall window)
+    private var fecFrames: [UInt32: InFlightFECFrame] = [:]
+    private var lastSubmittedFrameId: UInt32 = 0
+    private var hasSubmittedFrame = false
 
     private var lastIdrRequestTime: CFAbsoluteTime = 0
     private var framesInWindow = 0
     private var bytesInWindow: Int64 = 0
+    private var fecRecoveredInWindow = 0
+    private var droppedInWindow = 0
+    private var latestRttMs = 1
     private var stopped = false
 
     init(session: ActiveConnection) {
         self.host = session.host
         self.tcpPort = session.tcpPort
+        self.udpPort = session.udpPort
         self.sessionId = session.sessionId
         self.codec = session.codec
         self.maxWidth = session.maxWidth
@@ -66,14 +122,16 @@ final class UDPTransport: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             self?.renderer.flushAndReset()
+            self?.sendUDPBind()
             self?.requestKeyframeThrottled(force: true)
         }
 
-        openConnection()
+        openTCPConnection()
+        openUDPConnection()
         startTimers()
     }
 
-    private func openConnection() {
+    private func openTCPConnection() {
         guard !stopped else { return }
         rxBuffer.removeAll(keepingCapacity: true)
         rxReadOffset = 0
@@ -86,7 +144,7 @@ final class UDPTransport: ObservableObject {
 
         guard let nwPort = NWEndpoint.Port(rawValue: tcpPort) else { return }
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
-        self.connection = conn
+        self.tcpConn = conn
 
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
@@ -94,12 +152,14 @@ final class UDPTransport: ObservableObject {
             case .ready:
                 DispatchQueue.main.async { self.isConnected = true }
                 self.sendHello()
-                self.readNextChunk()
+                self.sendStreamOptions()
+                self.sendUDPBind()
+                self.readNextTCPChunk()
             case .failed, .cancelled:
                 DispatchQueue.main.async { self.isConnected = false }
                 if !self.stopped {
                     self.rxQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                        self?.openConnection()
+                        self?.openTCPConnection()
                     }
                 }
             default:
@@ -108,6 +168,28 @@ final class UDPTransport: ObservableObject {
         }
 
         conn.start(queue: rxQueue)
+    }
+
+    private func openUDPConnection() {
+        guard !stopped else { return }
+        udpBound = false
+        fecFrames.removeAll(keepingCapacity: true)
+        hasSubmittedFrame = false
+
+        let params = NWParameters.udp
+        params.serviceClass = .interactiveVideo
+        guard let nwPort = NWEndpoint.Port(rawValue: udpPort) else { return }
+        let uconn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        self.udpConn = uconn
+
+        uconn.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            if case .ready = state {
+                self.sendUDPBind()
+                self.readNextUDPDatagram()
+            }
+        }
+        uconn.start(queue: rxQueue)
     }
 
     func stop() {
@@ -120,8 +202,12 @@ final class UDPTransport: ObservableObject {
         heartbeatTimer = nil
         statsTimer?.cancel()
         statsTimer = nil
-        connection?.cancel()
-        connection = nil
+        tcpConn?.cancel()
+        tcpConn = nil
+        udpConn?.cancel()
+        udpConn = nil
+        udpBound = false
+        fecFrames.removeAll()
         renderer.flushAndReset()
         DispatchQueue.main.async {
             self.isConnected = false
@@ -142,15 +228,30 @@ final class UDPTransport: ObservableObject {
         requestKeyframeThrottled(force: true)
     }
 
+    func updateAdvancedOptions(transport: TransportPreference, fecPercent: Int, bitrateMbps: Int) {
+        self.transportPref = transport
+        self.fecPercent = max(10, min(40, fecPercent))
+        self.bitrateLimitMbps = max(0, min(60, bitrateMbps))
+        sendStreamOptions()
+        if transport != .forceTCP {
+            sendUDPBind()
+        }
+        requestKeyframeThrottled(force: true)
+    }
+
     func switchMonitor(_ monitorIndex: UInt8) {
-        sendFramed(RCProtocol.buildSwitchMonitor(sessionId: sessionId, monitor: monitorIndex))
+        sendTCPFramed(RCProtocol.buildSwitchMonitor(sessionId: sessionId, monitor: monitorIndex))
     }
 
     private func startTimers() {
         let hb = DispatchSource.makeTimerSource(queue: txQueue)
         hb.schedule(deadline: .now() + 1.0, repeating: 1.5)
         hb.setEventHandler { [weak self] in
-            self?.sendHello()
+            guard let self else { return }
+            self.sendHello()
+            if self.transportPref != .forceTCP {
+                self.sendUDPBind()
+            }
         }
         hb.resume()
         self.heartbeatTimer = hb
@@ -161,12 +262,41 @@ final class UDPTransport: ObservableObject {
             guard let self else { return }
             let count = self.framesInWindow
             let bytes = self.bytesInWindow
+            let fecRec = self.fecRecoveredInWindow
+            let dropped = self.droppedInWindow
             self.framesInWindow = 0
             self.bytesInWindow = 0
+            self.fecRecoveredInWindow = 0
+            self.droppedInWindow = 0
+
             let mbps = Double(bytes * 8) / 1_000_000.0
+            let rtt = self.latestRttMs
+            let health: NetworkHealthLevel
+            if dropped >= 2 || rtt > 55 {
+                health = .congested
+            } else if dropped > 0 || rtt > 22 || fecRec >= 6 {
+                health = .good
+            } else {
+                health = .excellent
+            }
+
+            // Send Sunshine/Moonlight ABR telemetry feedback to Windows server!
+            self.sendTCPFramed(
+                RCProtocol.buildClientStats(
+                    sessionId: self.sessionId,
+                    recvFpsX10: UInt16(min(65535, count * 10)),
+                    fecRecovered: UInt16(min(65535, fecRec)),
+                    dropped: UInt16(min(65535, dropped)),
+                    rttMs: UInt16(min(65535, rtt))
+                )
+            )
+
             DispatchQueue.main.async {
                 self.fps = count
                 self.bitrateMbps = mbps
+                self.fecRecoveredTotal += fecRec
+                self.droppedFramesTotal += dropped
+                self.networkHealth = health
             }
         }
         st.resume()
@@ -183,98 +313,232 @@ final class UDPTransport: ObservableObject {
             quality: UInt8(max(50, min(95, quality))),
             clientTsUs: nowUs
         )
-        sendFramed(pkt)
+        sendTCPFramed(pkt)
+    }
+
+    private func sendStreamOptions() {
+        let pkt = RCProtocol.buildStreamOptions(
+            sessionId: sessionId,
+            transportPref: UInt8(transportPref.rawValue),
+            fecPercent: UInt8(fecPercent),
+            bitrateMbps: UInt8(bitrateLimitMbps)
+        )
+        sendTCPFramed(pkt)
+    }
+
+    private func sendUDPBind() {
+        let pkt = RCProtocol.buildUDPBind(sessionId: sessionId)
+        txQueue.async { [weak self] in
+            self?.udpConn?.send(content: pkt, completion: .idempotent)
+        }
     }
 
     func requestKeyframeThrottled(force: Bool = false) {
         let now = CFAbsoluteTimeGetCurrent()
-        if !force && (now - lastIdrRequestTime) < 0.25 {
+        if !force && (now - lastIdrRequestTime) < 0.22 {
             return
         }
         lastIdrRequestTime = now
-        sendFramed(RCProtocol.buildRequestIDR(sessionId: sessionId))
+        sendTCPFramed(RCProtocol.buildRequestIDR(sessionId: sessionId))
     }
 
-    private func sendFramed(_ payload: Data) {
+    private func sendTCPFramed(_ payload: Data) {
         var framed = Data(capacity: 4 + payload.count)
         framed.appendLE(UInt32(payload.count))
         framed.append(payload)
         txQueue.async { [weak self] in
-            self?.connection?.send(content: framed, completion: .idempotent)
+            self?.tcpConn?.send(content: framed, completion: .idempotent)
         }
     }
 
-    // MARK: - Sub-Millisecond Binary Input Senders
+    // MARK: - Sub-Millisecond Binary Input Senders (Over Reliable TCP_NODELAY)
 
     func sendMouseAbs(nx: Float, ny: Float, monitor: UInt8 = 1) {
-        sendFramed(RCProtocol.buildMouseAbs(sessionId: sessionId, monitor: monitor, nx: nx, ny: ny))
+        sendTCPFramed(RCProtocol.buildMouseAbs(sessionId: sessionId, monitor: monitor, nx: nx, ny: ny))
     }
 
     func sendMouseRel(dx: Float, dy: Float) {
-        sendFramed(RCProtocol.buildMouseRel(sessionId: sessionId, dx: dx, dy: dy))
+        sendTCPFramed(RCProtocol.buildMouseRel(sessionId: sessionId, dx: dx, dy: dy))
     }
 
     func sendMouseButton(_ button: MouseButton, action: MouseAction, nx: Float = -1, ny: Float = -1, monitor: UInt8 = 1) {
-        sendFramed(RCProtocol.buildMouseButton(sessionId: sessionId, monitor: monitor, button: button, action: action, nx: nx, ny: ny))
+        sendTCPFramed(RCProtocol.buildMouseButton(sessionId: sessionId, monitor: monitor, button: button, action: action, nx: nx, ny: ny))
     }
 
     func sendMouseWheel(dx: Float, dy: Float) {
-        sendFramed(RCProtocol.buildMouseWheel(sessionId: sessionId, dx: dx, dy: dy))
+        sendTCPFramed(RCProtocol.buildMouseWheel(sessionId: sessionId, dx: dx, dy: dy))
     }
 
     func sendKey(vk: UInt16, action: KeyAction = .tap) {
-        sendFramed(RCProtocol.buildKey(sessionId: sessionId, action: action, vk: vk))
+        sendTCPFramed(RCProtocol.buildKey(sessionId: sessionId, action: action, vk: vk))
     }
 
     func sendHotkey(_ vks: [UInt16]) {
-        sendFramed(RCProtocol.buildHotkey(sessionId: sessionId, vks: vks))
+        sendTCPFramed(RCProtocol.buildHotkey(sessionId: sessionId, vks: vks))
     }
 
     func sendUnicodeText(_ text: String) {
         guard !text.isEmpty else { return }
-        sendFramed(RCProtocol.buildUnicodeText(sessionId: sessionId, text: text))
+        sendTCPFramed(RCProtocol.buildUnicodeText(sessionId: sessionId, text: text))
     }
 
-    // MARK: - High-Throughput 256KB Pipelined Chunk Reader
+    // MARK: - Channel 2: UDP 8766 Gaming Reed-Solomon FEC Receiver
 
-    private func readNextChunk() {
-        connection?.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
+    private func readNextUDPDatagram() {
+        udpConn?.receiveMessage { [weak self] data, _, _, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.bytesInWindow += Int64(data.count)
+                self.handleUDPDatagram(data)
+            }
+            if error == nil && !self.stopped {
+                self.readNextUDPDatagram()
+            }
+        }
+    }
+
+    private func handleUDPDatagram(_ data: Data) {
+        guard let first = data.first else { return }
+        if first == RCPacketType.udpBound.rawValue {
+            if !udpBound {
+                udpBound = true
+                DispatchQueue.main.async { self.activeTransportLabel = "UDP+FEC" }
+            }
+            return
+        }
+
+        guard first == RCPacketType.fecShard.rawValue,
+              let shard = RCProtocol.parseFECShard(data) else { return }
+
+        if !udpBound {
+            udpBound = true
+            DispatchQueue.main.async { self.activeTransportLabel = "UDP+FEC" }
+        }
+
+        let fid = shard.frameId
+        if hasSubmittedFrame && isFrameOlderOrEqual(fid, lastSubmittedFrameId) {
+            return
+        }
+
+        if var existing = fecFrames[fid] {
+            existing.shards[shard.shardIndex] = shard.payload
+            fecFrames[fid] = existing
+        } else {
+            fecFrames[fid] = InFlightFECFrame(
+                frameId: fid,
+                isKeyframe: shard.isKeyframe,
+                isHEVC: shard.isHEVC,
+                dataCount: shard.dataShards,
+                parityCount: shard.parityShards,
+                width: shard.width,
+                height: shard.height,
+                originalLen: shard.originalLen,
+                shardSize: shard.shardSize,
+                ptsUs: shard.ptsUs,
+                createdAt: CFAbsoluteTimeGetCurrent(),
+                shards: [shard.shardIndex: shard.payload]
+            )
+        }
+
+        if let ready = fecFrames[fid], ready.shards.count >= ready.dataCount {
+            if let (frameBytes, recovered) = ReedSolomonFEC.shared.decode(
+                shards: ready.shards,
+                dataCount: ready.dataCount,
+                parityCount: ready.parityCount,
+                originalLen: ready.originalLen,
+                shardSize: ready.shardSize
+            ) {
+                // Check if any older frames were skipped/unrecoverable -> request fast IDR if not a keyframe
+                var skipped = 0
+                for oldId in fecFrames.keys where isFrameOlder(oldId, fid) {
+                    fecFrames.removeValue(forKey: oldId)
+                    skipped += 1
+                }
+                fecFrames.removeValue(forKey: fid)
+
+                if skipped > 0 && !ready.isKeyframe {
+                    droppedInWindow += skipped
+                    requestKeyframeThrottled()
+                }
+                if recovered {
+                    fecRecoveredInWindow += 1
+                }
+
+                lastSubmittedFrameId = fid
+                hasSubmittedFrame = true
+                deliverDecodedFrame(
+                    payload: frameBytes,
+                    isKey: ready.isKeyframe,
+                    isHEVC: ready.isHEVC,
+                    width: Int(ready.width),
+                    height: Int(ready.height),
+                    ptsUs: ready.ptsUs
+                )
+                return
+            }
+        }
+
+        // Prune ancient incomplete frames (> 45ms old) to keep latency ultra-low
+        if fecFrames.count > 6 {
+            let now = CFAbsoluteTimeGetCurrent()
+            var pruned = 0
+            for (k, v) in fecFrames where (now - v.createdAt) > 0.045 {
+                fecFrames.removeValue(forKey: k)
+                pruned += 1
+            }
+            if pruned > 0 {
+                droppedInWindow += pruned
+                requestKeyframeThrottled()
+            }
+        }
+    }
+
+    @inline(__always)
+    private func isFrameOlder(_ a: UInt32, _ b: UInt32) -> Bool {
+        Int32(bitPattern: a &- b) < 0
+    }
+
+    @inline(__always)
+    private func isFrameOlderOrEqual(_ a: UInt32, _ b: UInt32) -> Bool {
+        Int32(bitPattern: a &- b) <= 0
+    }
+
+    // MARK: - Channel 1: TCP 8767 Control + Reliable Fallback Reader
+
+    private func readNextTCPChunk() {
+        tcpConn?.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
                 self.bytesInWindow += Int64(data.count)
                 self.rxBuffer.append(data)
-                self.drainCompleteFrames()
+                self.drainCompleteTCPFrames()
             }
             if isComplete || error != nil {
-                self.connection?.cancel()
+                self.tcpConn?.cancel()
                 return
             }
             if !self.stopped {
-                self.readNextChunk()
+                self.readNextTCPChunk()
             }
         }
     }
 
-    private func drainCompleteFrames() {
+    private func drainCompleteTCPFrames() {
         while rxBuffer.count - rxReadOffset >= 4 {
             let msgLen = Int(rxBuffer.readLE(UInt32.self, at: rxReadOffset))
             if msgLen <= 0 || msgLen > 6_000_000 {
-                // Framing desync safety
-                connection?.cancel()
+                tcpConn?.cancel()
                 return
             }
             let totalNeeded = 4 + msgLen
-            guard rxBuffer.count - rxReadOffset >= totalNeeded else {
-                break
-            }
+            guard rxBuffer.count - rxReadOffset >= totalNeeded else { break }
             let bodyStart = rxReadOffset + 4
             let bodyEnd = bodyStart + msgLen
             let msg = rxBuffer.subdata(in: bodyStart..<bodyEnd)
             rxReadOffset = bodyEnd
-            handleMessage(msg)
+            handleTCPMessage(msg)
         }
 
-        // Compact buffer periodically in O(1) amortized time
         if rxReadOffset > 0 {
             if rxReadOffset == rxBuffer.count {
                 rxBuffer.removeAll(keepingCapacity: true)
@@ -286,17 +550,20 @@ final class UDPTransport: ObservableObject {
         }
     }
 
-    private func handleMessage(_ data: Data) {
+    private func handleTCPMessage(_ data: Data) {
         guard let first = data.first else { return }
 
         if first == RCPacketType.pong.rawValue, data.count >= 11 {
             let echoedUs = data.readLE(UInt64.self, at: 1)
             let srvFpsX10 = Int(data.readLE(UInt16.self, at: 9))
+            let usingUdp = data.count >= 12 ? (data[11] == 1) : udpBound
             let nowUs = UInt64(CFAbsoluteTimeGetCurrent() * 1_000_000)
             let rtt = nowUs >= echoedUs ? max(1, Int((nowUs - echoedUs) / 1000)) : 1
+            self.latestRttMs = rtt
             DispatchQueue.main.async {
                 self.rttMs = rtt
                 self.serverFps = srvFpsX10 / 10
+                self.activeTransportLabel = usingUdp ? "UDP+FEC" : "TCP"
             }
             return
         }
@@ -313,7 +580,6 @@ final class UDPTransport: ObservableObject {
             return
         }
 
-        // Complete zero-drop video frame: [1B 0x03][1B flags][2B w][2B h][8B pts_us][AVCC/HVCC bytes]
         if first == RCPacketType.videoFrame.rawValue, data.count > 14 {
             let flags = data[1]
             let isKey = (flags & 1) != 0
@@ -322,16 +588,21 @@ final class UDPTransport: ObservableObject {
             let h = Int(data.readLE(UInt16.self, at: 4))
             let ptsUs = data.readLE(UInt64.self, at: 6)
             let payload = data.subdata(in: 14..<data.count)
+            DispatchQueue.main.async {
+                if self.activeTransportLabel != "TCP" { self.activeTransportLabel = "TCP" }
+            }
+            deliverDecodedFrame(payload: payload, isKey: isKey, isHEVC: isHEVC, width: w, height: h, ptsUs: ptsUs)
+        }
+    }
 
-            framesInWindow += 1
-            renderer.enqueueFrame(data: payload, isKeyframe: isKey, ptsUs: ptsUs)
-
-            if videoWidth != w || videoHeight != h {
-                DispatchQueue.main.async {
-                    self.videoWidth = w
-                    self.videoHeight = h
-                    self.activeCodecLabel = isHEVC ? "HEVC" : "H.264"
-                }
+    private func deliverDecodedFrame(payload: Data, isKey: Bool, isHEVC: Bool, width: Int, height: Int, ptsUs: UInt64) {
+        framesInWindow += 1
+        renderer.enqueueFrame(data: payload, isKeyframe: isKey, ptsUs: ptsUs)
+        if videoWidth != width || videoHeight != height {
+            DispatchQueue.main.async {
+                self.videoWidth = width
+                self.videoHeight = height
+                self.activeCodecLabel = isHEVC ? "HEVC" : "H.264"
             }
         }
     }

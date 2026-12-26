@@ -155,6 +155,7 @@ class H264StreamEncoder:
         self._height = 0
         self._quality = 88
         self._fps = 120
+        self._target_bitrate_mbps = 0  # 0 = auto from quality/res/codec
         self._pts = 0
         self._start_ns = time.monotonic_ns()
         self._codec_str = "avc1.4D0432"
@@ -277,13 +278,14 @@ class H264StreamEncoder:
         vf_yuv = self._graph_sink.pull()
         return vf_yuv, tw, th
 
-    def _ensure_open(self, width: int, height: int, fps: int, quality: int) -> None:
+    def _ensure_open(self, width: int, height: int, fps: int, quality: int, bitrate_mbps: int = 0) -> None:
         if av is None:
             raise RuntimeError("PyAV is not installed")
         tw = _even(width)
         th = _even(height)
         fps_clamped = max(30, min(120, int(fps)))
         q_clamped = max(50, min(95, int(quality)))
+        br_clamped = max(0, min(60, int(bitrate_mbps)))
 
         if (
             self._ctx is not None
@@ -291,6 +293,7 @@ class H264StreamEncoder:
             and self._height == th
             and self._quality == q_clamped
             and self._fps == fps_clamped
+            and self._target_bitrate_mbps == br_clamped
         ):
             return
 
@@ -298,13 +301,42 @@ class H264StreamEncoder:
         gop = str(fps_clamped * 2)
 
         amf_quality = "speed" if fps_clamped >= 90 else "balanced"
+        # Sunshine-proven AMD AMF ultra-low-latency options (prevents static-screen bitrate overshoot!)
         hevc_candidates = [
-            ("hevc", "hevc_amf", {"usage": "ultralowlatency", "quality": amf_quality, "rc": "cbr", "g": gop, "aud": "0"}),
+            (
+                "hevc",
+                "hevc_amf",
+                {
+                    "usage": "ultralowlatency",
+                    "quality": amf_quality,
+                    "rc": "vbr_latency",
+                    "enforce_hrd": "1",
+                    "filler_data": "0",
+                    "header_insertion_mode": "gop",
+                    "max_au_size": "1400",
+                    "g": gop,
+                    "aud": "0",
+                },
+            ),
             ("hevc", "hevc_nvenc", {"preset": "p1", "tune": "ull", "rc": "cbr", "zerolatency": "1", "g": gop}),
             ("hevc", "hevc_qsv", {"preset": "veryfast", "look_ahead": "0", "g": gop}),
         ]
         h264_candidates = [
-            ("h264", "h264_amf", {"usage": "ultralowlatency", "quality": amf_quality, "rc": "cbr", "g": gop, "aud": "0"}),
+            (
+                "h264",
+                "h264_amf",
+                {
+                    "usage": "ultralowlatency",
+                    "quality": amf_quality,
+                    "rc": "vbr_latency",
+                    "enforce_hrd": "1",
+                    "filler_data": "0",
+                    "vbaq": "0",
+                    "max_au_size": "1400",
+                    "g": gop,
+                    "aud": "0",
+                },
+            ),
             ("h264", "h264_nvenc", {"preset": "p1", "tune": "ull", "rc": "cbr", "zerolatency": "1", "g": gop}),
             ("h264", "h264_qsv", {"preset": "veryfast", "look_ahead": "0", "g": gop}),
             (
@@ -328,7 +360,11 @@ class H264StreamEncoder:
         last_err: Optional[Exception] = None
         for family, cname, opts in candidates:
             try:
-                bitrate = self.quality_to_bitrate(q_clamped, fps_clamped, tw, is_hevc=(family == "hevc"))
+                bitrate = (
+                    br_clamped * 1_000_000
+                    if br_clamped > 0
+                    else self.quality_to_bitrate(q_clamped, fps_clamped, tw, is_hevc=(family == "hevc"))
+                )
                 ctx = av.CodecContext.create(cname, "w")
                 ctx.width = tw
                 ctx.height = th
@@ -350,6 +386,7 @@ class H264StreamEncoder:
                 self._height = th
                 self._quality = q_clamped
                 self._fps = fps_clamped
+                self._target_bitrate_mbps = br_clamped
                 self._pts = 0
                 self._start_ns = time.monotonic_ns()
                 self._avcc_b64 = None
@@ -379,11 +416,12 @@ class H264StreamEncoder:
         height: int,
         fps: int = 120,
         quality: int = 88,
+        bitrate_mbps: int = 0,
     ) -> Optional[EncodedVideoPacket]:
         if av is None:
             return None
 
-        self._ensure_open(width, height, fps, quality)
+        self._ensure_open(width, height, fps, quality, bitrate_mbps=bitrate_mbps)
         assert self._ctx is not None
 
         vf_yuv.pts = self._pts

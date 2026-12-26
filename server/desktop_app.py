@@ -181,6 +181,9 @@ if (-not (Get-NetFirewallRule -DisplayName "RemoteC Native UDP (UDP 8766)" -Erro
 if (-not (Get-NetFirewallRule -DisplayName "RemoteC Native Stream (TCP 8767)" -ErrorAction SilentlyContinue)) {{
     New-NetFirewallRule -DisplayName "RemoteC Native Stream (TCP 8767)" -Direction Inbound -Protocol TCP -LocalPort 8767 -Action Allow | Out-Null
 }}
+if (-not (Get-NetFirewallRule -DisplayName "RemoteC LAN Discovery (UDP 8768)" -ErrorAction SilentlyContinue)) {{
+    New-NetFirewallRule -DisplayName "RemoteC LAN Discovery (UDP 8768)" -Direction Inbound -Protocol UDP -LocalPort 8768 -Action Allow | Out-Null
+}}
 
 Write-Host "[3/3] Registering & starting NT AUTHORITY\SYSTEM Service..." -ForegroundColor Cyan
 $action = New-ScheduledTaskAction -Execute $ExePath -Argument $LaunchArgs -WorkingDirectory $RootDir
@@ -236,7 +239,11 @@ class RemoteCDesktopController:
         self.display_res: str = _get_primary_display_res()
 
         self._icon_uri: str = _load_icon_data_uri()
-        self._qr_uri: str = _make_qr_data_uri(f"https://{self.lan_ip}:{self.cfg.port}")
+        self._qr_uri: str = self._build_pair_qr()
+
+    def _build_pair_qr(self) -> str:
+        pair_url = f"remotec://pair?host={self.lan_ip}&port={self.cfg.port}&pin={self.cfg.pin}&https=1"
+        return _make_qr_data_uri(pair_url)
 
         self._uvicorn_server: Optional[uvicorn.Server] = None
         self._server_thread: Optional[threading.Thread] = None
@@ -330,6 +337,7 @@ class RemoteCDesktopController:
     def reset_pin(self) -> dict[str, Any]:
         self.cfg.pin = f"{secrets.randbelow(900000) + 100000}"
         save_config(self.cfg)
+        self._qr_uri = self._build_pair_qr()
         return self.get_state()
 
     def save_stream_prefs(self, fps: int, max_width: int, quality: int) -> dict[str, Any]:

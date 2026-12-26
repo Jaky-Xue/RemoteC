@@ -162,26 +162,27 @@ def create_app(cfg: Optional[AppConfig] = None, use_https: bool = False) -> Fast
     capturer = ScreenCapturer()
     input_ctrl = Win32InputController()
     audio_hub = AudioLoopbackHub()
-    udp_server = NativeUDPServer(bind_host=config.host, udp_port=config.udp_port)
-    tcp_stream_server = NativeTCPStreamServer(bind_host=config.host, port=config.native_tcp_port)
+    tcp_stream_server = NativeTCPStreamServer(
+        bind_host=config.host,
+        port=config.native_tcp_port,
+        udp_port=config.udp_port,
+        http_port=config.port,
+        device_name=config.device_name,
+        https_enabled=use_https,
+    )
     require_auth = auth.dependency()
 
-    app = FastAPI(title="RemoteC Server", version="2.1.0")
+    app = FastAPI(title="RemoteC Server", version="2.2.0")
 
     @app.on_event("startup")
     def _start_native_servers() -> None:
         try:
-            udp_server.start()
-        except Exception as exc:
-            logger.warning("Native UDP server could not bind port %d: %s", config.udp_port, exc)
-        try:
             tcp_stream_server.start()
         except Exception as exc:
-            logger.warning("Native TCP stream server could not bind port %d: %s", config.native_tcp_port, exc)
+            logger.warning("Native dual-channel stream server could not start: %s", exc)
 
     @app.on_event("shutdown")
     def _stop_native_servers() -> None:
-        udp_server.stop()
         tcp_stream_server.stop()
 
     app.add_middleware(
@@ -222,14 +223,6 @@ def create_app(cfg: Optional[AppConfig] = None, use_https: bool = False) -> Fast
         monitors = [asdict(m) for m in capturer.list_monitors()]
         mon_idx = req.monitor if any(m["index"] == req.monitor for m in monitors) else (monitors[0]["index"] if monitors else 1)
         sess_tcp = tcp_stream_server.create_session(
-            codec=req.codec,
-            max_width=req.max_width,
-            fps=req.fps,
-            quality=req.quality,
-            monitor=mon_idx,
-        )
-        # Also register the same session_id on UDP for backward compatibility
-        udp_server.create_session(
             codec=req.codec,
             max_width=req.max_width,
             fps=req.fps,

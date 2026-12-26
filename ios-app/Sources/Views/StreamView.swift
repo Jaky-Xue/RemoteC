@@ -39,6 +39,9 @@ struct StreamView: View {
     @State private var selectedMaxWidth: Int
     @State private var selectedFPS: Int
     @State private var selectedQuality: Int
+    @State private var transportPref: TransportPreference = .autoUDPFEC
+    @State private var fecPercent: Int = 22
+    @State private var bitrateMbps: Int = 0 // 0 = auto ABR
 
     @State private var toastText: String?
 
@@ -117,7 +120,7 @@ struct StreamView: View {
                                         Text(transport.fps > 0 ? "\(transport.fps) FPS" : "连接中")
                                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                                             .foregroundStyle(transport.fps >= 58 ? Color.green : Color.white)
-                                        Text("\(transport.rttMs > 0 ? "\(transport.rttMs)ms" : "--") · \(transport.activeCodecLabel)")
+                                        Text("\(transport.rttMs > 0 ? "\(transport.rttMs)ms" : "--") · \(transport.activeTransportLabel)")
                                             .font(.system(size: 9, weight: .medium, design: .monospaced))
                                             .foregroundStyle(Color.white.opacity(0.65))
                                     }
@@ -202,17 +205,19 @@ struct StreamView: View {
 
                 // Optional Moonlight-style Pro Telemetry HUD Overlay
                 if showTelemetryHUD {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 11) {
                         hudMetric("FPS", "\(transport.fps)", color: transport.fps >= 58 ? .green : .orange)
                         hudMetric("RTT", "\(transport.rttMs)ms", color: .cyan)
-                        hudMetric("码率", String(format: "%.1f Mbps", transport.bitrateMbps), color: .white)
-                        hudMetric("画质", "\(transport.videoWidth)×\(transport.videoHeight)", color: .white)
-                        hudMetric("解码", "\(transport.activeCodecLabel) 硬解", color: .green)
+                        hudMetric("协议", transport.activeTransportLabel, color: .green)
+                        hudMetric("码率", String(format: "%.1fM", transport.bitrateMbps), color: .white)
+                        hudMetric("FEC救回", "\(transport.fecRecoveredTotal)", color: .mint)
+                        hudMetric("丢帧", "\(transport.droppedFramesTotal)", color: transport.droppedFramesTotal == 0 ? .white : .orange)
+                        hudMetric("网络", transport.networkHealth.rawValue, color: transport.networkHealth == .congested ? .orange : .green)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
-                    .background(Color.black.opacity(0.68), in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
+                    .background(Color.black.opacity(0.72), in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
                     .allowsHitTesting(false)
                 }
 
@@ -299,6 +304,9 @@ struct StreamView: View {
                 maxWidth: $selectedMaxWidth,
                 fps: $selectedFPS,
                 quality: $selectedQuality,
+                transportPref: $transportPref,
+                fecPercent: $fecPercent,
+                bitrateMbps: $bitrateMbps,
                 naturalScroll: $naturalScroll,
                 scrollSensitivity: $scrollSensitivity,
                 showTelemetryHUD: $showTelemetryHUD,
@@ -309,7 +317,12 @@ struct StreamView: View {
                         fps: selectedFPS,
                         quality: selectedQuality
                     )
-                    showToast("已应用画质与帧率设置")
+                    transport.updateAdvancedOptions(
+                        transport: transportPref,
+                        fecPercent: fecPercent,
+                        bitrateMbps: bitrateMbps
+                    )
+                    showToast("已应用画质、码率与 UDP+FEC 传输参数")
                 },
                 onDisconnect: {
                     showSettings = false
@@ -578,6 +591,9 @@ private struct StreamSettingsSheet: View {
     @Binding var maxWidth: Int
     @Binding var fps: Int
     @Binding var quality: Int
+    @Binding var transportPref: TransportPreference
+    @Binding var fecPercent: Int
+    @Binding var bitrateMbps: Int
     @Binding var naturalScroll: Bool
     @Binding var scrollSensitivity: CGFloat
     @Binding var showTelemetryHUD: Bool
@@ -594,9 +610,62 @@ private struct StreamSettingsSheet: View {
                         // Telemetry grid
                         HStack(spacing: 10) {
                             telemetryTile(label: "实时帧率", value: "\(transport.fps) FPS", accent: transport.fps >= 58 ? .green : .orange)
-                            telemetryTile(label: "通道延迟", value: "\(transport.rttMs) ms", accent: StreamUITheme.brandStart)
-                            telemetryTile(label: "实时码率", value: String(format: "%.1f Mbps", transport.bitrateMbps), accent: .cyan)
+                            telemetryTile(label: "传输通道", value: "\(transport.activeTransportLabel) · \(transport.rttMs)ms", accent: StreamUITheme.brandStart)
+                            telemetryTile(label: "FEC纠错 / 码率", value: "\(transport.fecRecoveredTotal)包 · \(String(format: "%.1fM", transport.bitrateMbps))", accent: .cyan)
                         }
+
+                        // Moonlight/Sunshine Low-Latency Network Engine card
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text("电竞低延迟传输引擎 (Moonlight / Sunshine 模式)")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("传输协议").font(.caption).foregroundStyle(.secondary)
+                                Picker("传输协议", selection: $transportPref) {
+                                    ForEach(TransportPreference.allCases) { p in
+                                        Text(p.label).tag(p)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("Reed-Solomon FEC 前向纠错冗余").font(.caption).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(fecPercent)%").font(.caption.bold().monospacedDigit()).foregroundStyle(StreamUITheme.brandStart)
+                                }
+                                Picker("FEC", selection: $fecPercent) {
+                                    Text("15% 省流").tag(15)
+                                    Text("22% 均衡").tag(22)
+                                    Text("30% 强抗丢包").tag(30)
+                                }
+                                .pickerStyle(.segmented)
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("目标视频码率（0 = 自动 ABR 动态调节）").font(.caption).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(bitrateMbps == 0 ? "自动 ABR" : "\(bitrateMbps) Mbps")
+                                        .font(.caption.bold().monospacedDigit())
+                                        .foregroundStyle(StreamUITheme.brandStart)
+                                }
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(bitrateMbps) },
+                                        set: { bitrateMbps = Int($0) }
+                                    ),
+                                    in: 0...50,
+                                    step: 2
+                                )
+                                .tint(StreamUITheme.brandStart)
+                            }
+                        }
+                        .padding(18)
+                        .background(StreamUITheme.cardDark, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
 
                         // Stream quality card
                         VStack(alignment: .leading, spacing: 14) {

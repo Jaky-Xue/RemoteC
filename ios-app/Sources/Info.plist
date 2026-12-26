@@ -31,6 +31,8 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>RemoteC 需要使用 iPad 摄像头扫描电脑端二维码以实现一键快速配对连接。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>RemoteC 需要访问本地局域网以低延迟直连并操控您的 Windows 电脑。</string>
 	<key>UIApplicationSceneManifest</key>

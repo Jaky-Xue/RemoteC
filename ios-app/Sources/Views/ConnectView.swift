@@ -70,8 +70,10 @@ struct ConnectView: View {
     @AppStorage("rc_fps") private var fps = 120
     @AppStorage("rc_quality") private var quality = 88
 
+    @StateObject private var discovery = LANDiscoveryClient()
     @State private var showPin = false
     @State private var showAdvanced = false
+    @State private var showQRScanner = false
 
     private var codec: VideoCodecChoice {
         VideoCodecChoice(rawValue: codecRaw) ?? .hevc
@@ -135,6 +137,31 @@ struct ConnectView: View {
                 }
             }
         }
+        .onAppear { discovery.start() }
+        .onDisappear { discovery.stop() }
+        .sheet(isPresented: $showQRScanner) {
+            QRScannerSheet { qr in
+                host = qr.host
+                portText = String(qr.port)
+                useHTTPS = qr.useHTTPS
+                if let scannedPin = qr.pin, !scannedPin.isEmpty {
+                    pin = scannedPin
+                    Task {
+                        await appState.connect(
+                            host: qr.host,
+                            port: qr.port,
+                            pin: scannedPin,
+                            useHTTPS: qr.useHTTPS,
+                            codec: codec,
+                            maxWidth: maxWidth,
+                            fps: fps,
+                            quality: quality
+                        )
+                    }
+                }
+            }
+            .preferredColorScheme(.dark)
+        }
     }
 
     // MARK: - Wide iPad Left Showcase Column
@@ -172,18 +199,18 @@ struct ConnectView: View {
             VStack(spacing: 12) {
                 featureRow(
                     icon: "bolt.horizontal.fill",
-                    title: "零丢包原生 TCP 8767 通道",
-                    detail: "完整关键帧直达 VideoToolbox，彻底告别花屏与画面不同步"
+                    title: "电竞级 UDP+FEC 纠错双通道",
+                    detail: "参考 Moonlight/Sunshine：GF(256) Reed-Solomon 前向纠错，Wi-Fi 丢包 0 卡顿"
                 )
                 featureRow(
                     icon: "sparkles.tv.fill",
-                    title: "点对点 2.8K · 120Hz ProMotion",
-                    detail: "AMD 显卡硬件 HEVC 编码 + Windows HDR 精准色彩校准"
+                    title: "秒开无黑屏 · 120Hz ProMotion",
+                    detail: "C++ BGRA 直采 + AMD VCN NV12 硬件编码 + 自适应动态码率 (ABR)"
                 )
                 featureRow(
-                    icon: "hand.draw.fill",
-                    title: "iPad 专属直触操控 + 妙控键盘",
-                    detail: "无虚拟光标延迟，支持双指缩放滚屏、三指手势与全快捷键"
+                    icon: "qrcode.viewfinder",
+                    title: "扫码秒连 + 局域网自动发现",
+                    detail: "对准电脑端二维码 0.2 秒自动填入 IP/PIN 并直连，支持音频/摄像头/文件互传"
                 )
             }
 
@@ -325,22 +352,75 @@ struct ConnectView: View {
                     Text("连接到 Windows 电脑")
                         .font(.title3.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("填入电脑端 RemoteC 显示的局域网 IP 与 PIN 密码")
+                    Text("扫码秒连，或点击下方自动发现的局域网电脑")
                         .font(.caption)
                         .foregroundStyle(Color.white.opacity(0.58))
                 }
                 Spacer()
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 7, height: 7)
-                    Text("TCP 8767")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.76))
+                Button {
+                    showQRScanner = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.system(size: 14, weight: .bold))
+                        Text("扫码秒连")
+                            .font(.caption.weight(.bold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(RCTheme.brandGradient, in: Capsule())
+                    .foregroundStyle(.white)
+                    .shadow(color: RCTheme.brandEnd.opacity(0.4), radius: 10, x: 0, y: 4)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.white.opacity(0.07), in: Capsule())
+                .buttonStyle(.plain)
+            }
+
+            // Moonlight-style automatic LAN PC Discovery bar
+            if !discovery.hosts.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 6) {
+                        Circle().fill(Color.green).frame(width: 7, height: 7)
+                        Text("局域网已发现 \(discovery.hosts.count) 台电脑（点击填入）")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.green.opacity(0.92))
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(discovery.hosts) { item in
+                                let selected = host == item.ip
+                                Button {
+                                    host = item.ip
+                                    portText = String(item.httpPort)
+                                    useHTTPS = item.useHTTPS
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "desktopcomputer")
+                                            .foregroundStyle(RCTheme.brandStart)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(item.deviceName)
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(.white)
+                                            Text(item.ip)
+                                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                                .foregroundStyle(Color.white.opacity(0.65))
+                                        }
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        selected ? RCTheme.brandStart.opacity(0.24) : Color.white.opacity(0.06),
+                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(selected ? RCTheme.brandStart : RCTheme.hairline, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
             }
 
             // Host IP + Port
