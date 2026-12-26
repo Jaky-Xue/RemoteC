@@ -137,3 +137,44 @@ def get_lan_ips() -> list[str]:
     if not ips:
         ips.append("127.0.0.1")
     return ips
+
+
+def get_tailscale_ip() -> str:
+    """Return this PC's active Tailscale IPv4 (100.64.0.0/10 CGNAT mesh), or '' if not running."""
+    import psutil
+
+    try:
+        stats = psutil.net_if_stats()
+        for iface, addrs in psutil.net_if_addrs().items():
+            st = stats.get(iface)
+            if st is not None and not st.isup:
+                continue
+            is_ts_iface = "tailscale" in iface.lower()
+            for addr in addrs:
+                if addr.family != socket.AF_INET:
+                    continue
+                ip = addr.address
+                if not ip:
+                    continue
+                parts = ip.split(".")
+                if len(parts) == 4 and parts[0] == "100":
+                    try:
+                        second = int(parts[1])
+                        if 64 <= second <= 127:
+                            if is_ts_iface:
+                                return ip
+                    except ValueError:
+                        pass
+        # Second pass: accept any 100.64-127.x.x even if adapter renamed
+        for iface, addrs in psutil.net_if_addrs().items():
+            st = stats.get(iface)
+            if st is not None and not st.isup:
+                continue
+            for addr in addrs:
+                if addr.family == socket.AF_INET and addr.address.startswith("100."):
+                    parts = addr.address.split(".")
+                    if len(parts) == 4 and 64 <= int(parts[1]) <= 127:
+                        return addr.address
+    except Exception:
+        pass
+    return ""

@@ -3,6 +3,7 @@ import Foundation
 
 struct DiscoveredHost: Identifiable, Equatable {
     let ip: String
+    let tailscaleIP: String
     let deviceName: String
     let httpPort: Int
     let useHTTPS: Bool
@@ -15,6 +16,7 @@ private struct BeaconPayload: Decodable {
     let app: String?
     let device: String?
     let ip: String?
+    let tailscale_ip: String?
     let port: Int?
     let https: Bool?
 }
@@ -83,6 +85,7 @@ final class LANDiscoveryClient: ObservableObject {
                    let ip = p.ip, !ip.isEmpty {
                     let host = DiscoveredHost(
                         ip: ip,
+                        tailscaleIP: p.tailscale_ip ?? "",
                         deviceName: p.device ?? "Windows PC",
                         httpPort: p.port ?? 8765,
                         useHTTPS: p.https ?? true,

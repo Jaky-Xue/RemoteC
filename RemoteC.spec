@@ -29,6 +29,7 @@ hiddenimports = [
     "server.session_launcher",
     "server.native_stream",
     "server.fec_rs",
+    "server.audio_codec",
     "server.udp_streamer",
     "server.h264_encoder",
     "server.screen_capture",

@@ -43,6 +43,8 @@ private struct InFlightFECFrame {
 ///   - Channel 2 (UDP 8766 + GF(256) Cauchy Reed-Solomon FEC): Zero HoL-blocking gaming video stream!
 final class UDPTransport: ObservableObject {
     @Published var isConnected = false
+    @Published var hasFirstFrame = false
+    @Published var connectionStage: String = "正在建立极速通道..."
     @Published var fps: Int = 0
     @Published var serverFps: Int = 0
     @Published var rttMs: Int = 0
@@ -56,6 +58,7 @@ final class UDPTransport: ObservableObject {
     @Published var networkHealth: NetworkHealthLevel = .excellent
 
     let renderer = HardwareVideoRenderer()
+    var onNeedsFailover: (() -> Void)?
 
     private let host: String
     private let tcpPort: UInt16
@@ -71,6 +74,9 @@ final class UDPTransport: ObservableObject {
 
     private var tcpConn: NWConnection?
     private var udpConn: NWConnection?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathInterfaceType: NWInterface.InterfaceType?
+    private var consecutiveFailures = 0
     private var udpBound = false
 
     private let rxQueue = DispatchQueue(label: "remotec.native.rx", qos: .userInteractive)
@@ -129,6 +135,29 @@ final class UDPTransport: ObservableObject {
         openTCPConnection()
         openUDPConnection()
         startTimers()
+        startNetworkMonitor()
+    }
+
+    private func startNetworkMonitor() {
+        pathMonitor?.cancel()
+        let mon = NWPathMonitor()
+        mon.pathUpdateHandler = { [weak self] path in
+            guard let self, !self.stopped else { return }
+            let curType: NWInterface.InterfaceType? =
+                path.usesInterfaceType(.wifi) ? .wifi :
+                (path.usesInterfaceType(.cellular) ? .cellular :
+                 (path.usesInterfaceType(.wiredEthernet) ? .wiredEthernet : nil))
+            if let prev = self.lastPathInterfaceType, prev != curType, path.status == .satisfied {
+                // Network switched (e.g., Wi-Fi <-> 5G)! Trigger dual-path Tailscale failover!
+                DispatchQueue.main.async {
+                    self.connectionStage = "检测到网络切换，正在自动切换最优路线..."
+                    self.onNeedsFailover?()
+                }
+            }
+            self.lastPathInterfaceType = curType
+        }
+        mon.start(queue: rxQueue)
+        pathMonitor = mon
     }
 
     private func openTCPConnection() {
@@ -150,7 +179,11 @@ final class UDPTransport: ObservableObject {
             guard let self else { return }
             switch state {
             case .ready:
-                DispatchQueue.main.async { self.isConnected = true }
+                self.consecutiveFailures = 0
+                DispatchQueue.main.async {
+                    self.isConnected = true
+                    self.connectionStage = "通道已就绪，正在等待显卡首帧出图..."
+                }
                 self.sendHello()
                 self.sendStreamOptions()
                 self.sendUDPBind()
@@ -158,8 +191,16 @@ final class UDPTransport: ObservableObject {
             case .failed, .cancelled:
                 DispatchQueue.main.async { self.isConnected = false }
                 if !self.stopped {
-                    self.rxQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                        self?.openTCPConnection()
+                    self.consecutiveFailures += 1
+                    if self.consecutiveFailures >= 2 {
+                        DispatchQueue.main.async {
+                            self.connectionStage = "当前路线中断，正在切换 LAN / Tailscale 备用路线..."
+                            self.onNeedsFailover?()
+                        }
+                    } else {
+                        self.rxQueue.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+                            self?.openTCPConnection()
+                        }
                     }
                 }
             default:
@@ -202,6 +243,8 @@ final class UDPTransport: ObservableObject {
         heartbeatTimer = nil
         statsTimer?.cancel()
         statsTimer = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
         tcpConn?.cancel()
         tcpConn = nil
         udpConn?.cancel()
@@ -211,6 +254,7 @@ final class UDPTransport: ObservableObject {
         renderer.flushAndReset()
         DispatchQueue.main.async {
             self.isConnected = false
+            self.hasFirstFrame = false
             self.fps = 0
             self.bitrateMbps = 0
         }
@@ -598,8 +642,9 @@ final class UDPTransport: ObservableObject {
     private func deliverDecodedFrame(payload: Data, isKey: Bool, isHEVC: Bool, width: Int, height: Int, ptsUs: UInt64) {
         framesInWindow += 1
         renderer.enqueueFrame(data: payload, isKeyframe: isKey, ptsUs: ptsUs)
-        if videoWidth != width || videoHeight != height {
+        if !hasFirstFrame || videoWidth != width || videoHeight != height {
             DispatchQueue.main.async {
+                if !self.hasFirstFrame { self.hasFirstFrame = true }
                 self.videoWidth = width
                 self.videoHeight = height
                 self.activeCodecLabel = isHEVC ? "HEVC" : "H.264"

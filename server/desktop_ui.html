@@ -522,6 +522,16 @@
               </div>
               <div class="endpoint-item">
                 <div>
+                  <div class="endpoint-label">Tailscale 远程外网专线（出门 5G / 异地自动切换）</div>
+                  <div class="endpoint-val" id="tsIpVal" style="color:#38bdf8;">检测中...</div>
+                </div>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <span id="tsStatusPill" class="pill pill-amber">检测</span>
+                  <button class="btn" id="copyTsBtn" onclick="copyText(state.tailscale_ip, '已复制 Tailscale IP')">复制</button>
+                </div>
+              </div>
+              <div class="endpoint-item">
+                <div>
                   <div class="endpoint-label">完整访问地址（支持电脑 / iPad 浏览器备用）</div>
                   <div class="endpoint-val" id="httpsUrlVal">--</div>
                 </div>
@@ -784,6 +794,21 @@ function renderState(s, syncPrefs = false) {
 
   document.getElementById('deviceName').textContent = state.device_name || 'RemoteC Host';
   document.getElementById('lanIpVal').textContent = state.lan_ip || '--';
+  const tsVal = document.getElementById('tsIpVal');
+  const tsPill = document.getElementById('tsStatusPill');
+  const tsBtn = document.getElementById('copyTsBtn');
+  if (state.tailscale_ip) {
+    tsVal.textContent = state.tailscale_ip;
+    tsPill.className = 'pill pill-green';
+    tsPill.textContent = '外网在线';
+    tsBtn.style.display = 'inline-flex';
+  } else {
+    tsVal.textContent = '未检测到 Tailscale（请先登录）';
+    tsVal.style.color = '#64748b';
+    tsPill.className = 'pill pill-amber';
+    tsPill.textContent = '未连接';
+    tsBtn.style.display = 'none';
+  }
   document.getElementById('httpsUrlVal').textContent = state.https_url || '--';
   document.getElementById('pinDigits').textContent = formatPin(state.pin);
   document.getElementById('statHttpsPort').textContent = ':' + state.port;

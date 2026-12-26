@@ -37,7 +37,7 @@ if sys.stdout is None or sys.stderr is None:
 import qrcode
 import uvicorn
 
-from server.config import BUNDLE_ROOT, IS_FROZEN, PROJECT_ROOT, AppConfig, get_lan_ips, load_config, save_config
+from server.config import BUNDLE_ROOT, IS_FROZEN, PROJECT_ROOT, AppConfig, get_lan_ips, get_tailscale_ip, load_config, save_config
 from server.main import create_app
 from server.tls_util import ensure_self_signed_cert
 
@@ -235,7 +235,8 @@ class RemoteCDesktopController:
         self.cfg: AppConfig = load_config()
         self.ips: list[str] = get_lan_ips()
         self.lan_ip: str = self.ips[0] if self.ips else "127.0.0.1"
-        self.alt_ips: list[str] = [ip for ip in self.ips[1:] if ip != "127.0.0.1"][:3]
+        self.tailscale_ip: str = get_tailscale_ip()
+        self.alt_ips: list[str] = [ip for ip in self.ips[1:] if ip != "127.0.0.1" and ip != self.tailscale_ip][:3]
         self.display_res: str = _get_primary_display_res()
 
         self._icon_uri: str = _load_icon_data_uri()
@@ -247,7 +248,11 @@ class RemoteCDesktopController:
         self._is_fullscreen: bool = False
 
     def _build_pair_qr(self) -> str:
-        pair_url = f"remotec://pair?host={self.lan_ip}&port={self.cfg.port}&pin={self.cfg.pin}&https=1"
+        from urllib.parse import quote
+
+        ts_part = f"&ts={self.tailscale_ip}" if self.tailscale_ip else ""
+        name_part = f"&name={quote(self.cfg.device_name)}"
+        pair_url = f"remotec://pair?host={self.lan_ip}{ts_part}&port={self.cfg.port}&pin={self.cfg.pin}{name_part}&https=1"
         return _make_qr_data_uri(pair_url)
 
     def attach_window(self, window: Any) -> None:
@@ -308,8 +313,10 @@ class RemoteCDesktopController:
         else:
             mode = "stopped"
 
+        self.tailscale_ip = get_tailscale_ip()
         return {
             "lan_ip": self.lan_ip,
+            "tailscale_ip": self.tailscale_ip,
             "alt_ips": self.alt_ips,
             "https_url": f"https://{self.lan_ip}:{self.cfg.port}",
             "port": self.cfg.port,

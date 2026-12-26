@@ -24,9 +24,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .audio_capture import AudioLoopbackHub
+from .audio_codec import encode_stereo_ima_adpcm
 from .auth import AuthManager
 from .camera_capture import CameraSession, list_camera_devices
-from .config import BUNDLE_ROOT, CONFIG_PATH, PROJECT_ROOT, AppConfig, get_lan_ips, load_config, save_config
+from .config import BUNDLE_ROOT, CONFIG_PATH, PROJECT_ROOT, AppConfig, get_lan_ips, get_tailscale_ip, load_config, save_config
 from .files_api import build_files_router
 from .h264_encoder import H264StreamEncoder
 from .screen_capture import ScreenCapturer, enable_dpi_awareness
@@ -36,6 +37,7 @@ from .udp_streamer import NativeUDPServer
 from .win32_desktop import (
     get_privilege_status,
     get_wol_info,
+    is_system_account,
     send_wol_packet,
     set_keep_awake,
 )
@@ -176,6 +178,13 @@ def create_app(cfg: Optional[AppConfig] = None, use_https: bool = False) -> Fast
 
     @app.on_event("startup")
     def _start_native_servers() -> None:
+        # Unattended Tailscale readiness: keep laptop network & OS awake when running as SYSTEM service
+        if is_system_account():
+            try:
+                set_keep_awake(True)
+                logger.info("Unattended SYSTEM mode: keep-awake enabled automatically for Tailscale.")
+            except Exception:
+                pass
         try:
             tcp_stream_server.start()
         except Exception as exc:
@@ -202,8 +211,9 @@ def create_app(cfg: Optional[AppConfig] = None, use_https: bool = False) -> Fast
         return {
             "ok": True,
             "name": "RemoteC",
-            "version": "1.0.0",
+            "version": "3.0.0",
             "device_name": config.device_name,
+            "tailscale_ip": get_tailscale_ip(),
         }
 
     @app.post("/api/auth/login")
@@ -881,7 +891,11 @@ def create_app(cfg: Optional[AppConfig] = None, use_https: bool = False) -> Fast
     # --- WebSocket: WASAPI System Audio Loopback Stream ---
 
     @app.websocket("/ws/audio")
-    async def ws_audio(ws: WebSocket, token: Optional[str] = Query(default=None)):
+    async def ws_audio(
+        ws: WebSocket,
+        token: Optional[str] = Query(default=None),
+        codec: str = Query(default="pcm"),
+    ):
         if not auth.verify_token(token):
             await ws.close(code=4401, reason="Unauthorized")
             return
@@ -907,12 +921,17 @@ def create_app(cfg: Optional[AppConfig] = None, use_https: bool = False) -> Fast
             await ws.close()
             return
 
+        use_adpcm = codec.lower() == "adpcm"
+        out_sr = (fmt.sample_rate // 2) if (use_adpcm and fmt.sample_rate >= 44100) else fmt.sample_rate
+        downsample_2x = use_adpcm and fmt.sample_rate >= 44100
+
         await ws.send_text(
             json.dumps(
                 {
                     "type": "audio_format",
-                    "sample_rate": fmt.sample_rate,
-                    "channels": fmt.channels,
+                    "codec": "adpcm" if use_adpcm else "pcm",
+                    "sample_rate": out_sr,
+                    "channels": 2 if use_adpcm else fmt.channels,
                     "device_name": fmt.device_name,
                 },
                 ensure_ascii=False,
@@ -922,7 +941,12 @@ def create_app(cfg: Optional[AppConfig] = None, use_https: bool = False) -> Fast
         try:
             while True:
                 chunk = await queue.get()
-                await ws.send_bytes(chunk)
+                if use_adpcm:
+                    enc_chunk = encode_stereo_ima_adpcm(chunk, channels=fmt.channels, downsample_2x=downsample_2x)
+                    if enc_chunk:
+                        await ws.send_bytes(enc_chunk)
+                else:
+                    await ws.send_bytes(chunk)
         except WebSocketDisconnect:
             pass
         except Exception as exc:

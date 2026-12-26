@@ -23,64 +23,77 @@ private struct StreamPreset: Identifiable {
     let maxWidth: Int
     let fps: Int
     let quality: Int
+    let autoScene: Bool
 }
 
 private let streamPresets: [StreamPreset] = [
     StreamPreset(
+        id: "smart",
+        title: "智能分档 (推荐)",
+        subtitle: "局域网 2240p·120Hz / 外网 1920p·90Hz",
+        badge: "AUTO",
+        codec: .hevc,
+        maxWidth: 2240,
+        fps: 120,
+        quality: 88,
+        autoScene: true
+    ),
+    StreamPreset(
         id: "ultra",
         title: "原生 2.8K 极清",
-        subtitle: "点对点文字锐利 · 120Hz 满帧",
-        badge: "推荐",
+        subtitle: "点对点文字锐利 · 适合强信号 Wi-Fi",
+        badge: "2.8K",
         codec: .hevc,
         maxWidth: 0,
         fps: 120,
-        quality: 88
+        quality: 90,
+        autoScene: false
     ),
     StreamPreset(
-        id: "balanced",
-        title: "1080P 超流畅",
-        subtitle: "低带宽高刷 · 办公浏览丝滑",
+        id: "gaming",
+        title: "电竞 1080P·120Hz",
+        subtitle: "最低延迟 · 校园网与 5G 均稳如泰山",
         badge: "120Hz",
         codec: .hevc,
         maxWidth: 1920,
         fps: 120,
-        quality: 84
-    ),
-    StreamPreset(
-        id: "saver",
-        title: "省流远程模式",
-        subtitle: "适合异地 Tailscale / 弱网",
-        badge: "60Hz",
-        codec: .hevc,
-        maxWidth: 1440,
-        fps: 60,
-        quality: 76
+        quality: 86,
+        autoScene: false
     ),
 ]
 
 struct ConnectView: View {
     @ObservedObject var appState: AppViewModel
+    @ObservedObject private var hostStore: SavedHostStore
 
-    @AppStorage("rc_host") private var host = "10.110.163.80"
+    @AppStorage("rc_host") private var lanIP = "10.110.163.80"
+    @AppStorage("rc_tailscale_ip") private var tailscaleIP = "100.115.207.36"
     @AppStorage("rc_port") private var portText = "8765"
     @AppStorage("rc_pin") private var pin = ""
     @AppStorage("rc_https") private var useHTTPS = true
     @AppStorage("rc_codec") private var codecRaw = VideoCodecChoice.hevc.rawValue
-    @AppStorage("rc_max_width") private var maxWidth = 0
+    @AppStorage("rc_max_width") private var maxWidth = 2240
     @AppStorage("rc_fps") private var fps = 120
     @AppStorage("rc_quality") private var quality = 88
+    @AppStorage("rc_auto_scene") private var autoSceneProfile = true
 
     @StateObject private var discovery = LANDiscoveryClient()
     @State private var showPin = false
     @State private var showAdvanced = false
     @State private var showQRScanner = false
 
+    init(appState: AppViewModel) {
+        self.appState = appState
+        self._hostStore = ObservedObject(wrappedValue: appState.hostStore)
+    }
+
     private var codec: VideoCodecChoice {
         VideoCodecChoice(rawValue: codecRaw) ?? .hevc
     }
 
     private var activePresetId: String? {
-        streamPresets.first(where: { $0.maxWidth == maxWidth && $0.fps == fps && $0.codec == codec })?.id
+        if autoSceneProfile { return "smart" }
+        return streamPresets.first(where: { !$0.autoScene && $0.maxWidth == maxWidth && $0.fps == fps && $0.codec == codec })?.id
     }
 
     var body: some View {
@@ -88,7 +101,6 @@ struct ConnectView: View {
             let isWide = geo.size.width >= 820
 
             ZStack {
-                // Deep obsidian base + ambient cobalt studio glow echoing the RC icon
                 RCTheme.bgDeep.ignoresSafeArea()
 
                 RadialGradient(
@@ -112,17 +124,21 @@ struct ConnectView: View {
                         if isWide {
                             HStack(alignment: .center, spacing: 44) {
                                 brandShowcaseColumn
-                                    .frame(maxWidth: 440, alignment: .leading)
+                                    .frame(maxWidth: 450, alignment: .leading)
 
                                 connectFormCard
-                                    .frame(maxWidth: 470)
+                                    .frame(maxWidth: 480)
                             }
                             .padding(.horizontal, 44)
                             .padding(.vertical, 36)
                             .frame(minHeight: geo.size.height)
                         } else {
-                            VStack(spacing: 28) {
+                            VStack(spacing: 26) {
                                 compactBrandHeader
+                                if !hostStore.hosts.isEmpty {
+                                    savedHostsSection
+                                        .frame(maxWidth: 500)
+                                }
                                 connectFormCard
                                     .frame(maxWidth: 500)
                                 presetStrip
@@ -137,25 +153,34 @@ struct ConnectView: View {
                 }
             }
         }
-        .onAppear { discovery.start() }
-        .onDisappear { discovery.stop() }
+        .onAppear {
+            discovery.start()
+            hostStore.probeAll()
+        }
+        .onDisappear {
+            discovery.stop()
+        }
         .sheet(isPresented: $showQRScanner) {
             QRScannerSheet { qr in
-                host = qr.host
+                if !qr.host.isEmpty { lanIP = qr.host }
+                if !qr.tailscaleIP.isEmpty { tailscaleIP = qr.tailscaleIP }
                 portText = String(qr.port)
                 useHTTPS = qr.useHTTPS
                 if let scannedPin = qr.pin, !scannedPin.isEmpty {
                     pin = scannedPin
                     Task {
-                        await appState.connect(
-                            host: qr.host,
+                        await appState.connectSmart(
+                            lanIP: qr.host,
+                            tailscaleIP: qr.tailscaleIP,
+                            deviceNameHint: qr.deviceName,
                             port: qr.port,
                             pin: scannedPin,
                             useHTTPS: qr.useHTTPS,
                             codec: codec,
                             maxWidth: maxWidth,
                             fps: fps,
-                            quality: quality
+                            quality: quality,
+                            autoSceneProfile: autoSceneProfile
                         )
                     }
                 }
@@ -164,16 +189,16 @@ struct ConnectView: View {
         }
     }
 
-    // MARK: - Wide iPad Left Showcase Column
+    // MARK: - Wide iPad Left Showcase Column (with Moonlight Saved Hosts!)
 
     private var brandShowcaseColumn: some View {
-        VStack(alignment: .leading, spacing: 26) {
+        VStack(alignment: .leading, spacing: 24) {
             HStack(spacing: 18) {
                 Image("BrandIcon")
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()
-                    .frame(width: 78, height: 78)
+                    .frame(width: 76, height: 76)
                     .shadow(color: RCTheme.brandEnd.opacity(0.55), radius: 22, x: 0, y: 10)
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -181,7 +206,7 @@ struct ConnectView: View {
                         Text("RemoteC")
                             .font(.system(size: 34, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
-                        Text("PRO")
+                        Text("v3.0")
                             .font(.system(size: 11, weight: .heavy))
                             .tracking(0.8)
                             .padding(.horizontal, 8)
@@ -189,34 +214,36 @@ struct ConnectView: View {
                             .background(RCTheme.brandGradient, in: Capsule())
                             .foregroundStyle(.white)
                     }
-                    Text("iPadOS 原生 120Hz 极速远程桌面")
+                    Text("局域网 + Tailscale 双路竞速 · 120Hz 原生串流")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(Color.white.opacity(0.68))
                 }
             }
 
-            // Feature highlights
-            VStack(spacing: 12) {
-                featureRow(
-                    icon: "bolt.horizontal.fill",
-                    title: "电竞级 UDP+FEC 纠错双通道",
-                    detail: "参考 Moonlight/Sunshine：GF(256) Reed-Solomon 前向纠错，Wi-Fi 丢包 0 卡顿"
-                )
-                featureRow(
-                    icon: "sparkles.tv.fill",
-                    title: "秒开无黑屏 · 120Hz ProMotion",
-                    detail: "C++ BGRA 直采 + AMD VCN NV12 硬件编码 + 自适应动态码率 (ABR)"
-                )
-                featureRow(
-                    icon: "qrcode.viewfinder",
-                    title: "扫码秒连 + 局域网自动发现",
-                    detail: "对准电脑端二维码 0.2 秒自动填入 IP/PIN 并直连，支持音频/摄像头/文件互传"
-                )
+            if !hostStore.hosts.isEmpty {
+                savedHostsSection
+            } else {
+                VStack(spacing: 12) {
+                    featureRow(
+                        icon: "bolt.horizontal.fill",
+                        title: "局域网 + Tailscale 自动竞速切换",
+                        detail: "扫码一次同时绑定局域网与 Tailscale，出门切 5G 自动走 Tailscale 专线"
+                    )
+                    featureRow(
+                        icon: "sparkles.tv.fill",
+                        title: "秒开无黑屏 · UDP+FEC 电竞防抖",
+                        detail: "常驻 DXGI 120Hz 显卡管线 + GF(256) Reed-Solomon 前向纠错，绝不中途卡顿重建"
+                    )
+                    featureRow(
+                        icon: "waveform.circle.fill",
+                        title: "192k 压缩音频 · 摄像头 · 文件互传",
+                        detail: "8 倍低带宽压缩音频专为 5G/Tailscale 优化，内置锁屏远程解锁与精准触控板"
+                    )
+                }
             }
 
-            // Quick Quality Presets
             VStack(alignment: .leading, spacing: 10) {
-                Text("快捷画质预设")
+                Text("场景画质档位")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.white.opacity(0.5))
                     .tracking(0.5)
@@ -226,13 +253,125 @@ struct ConnectView: View {
         }
     }
 
+    // MARK: - Moonlight-Style Saved Hosts Grid (1-Tap Reconnect!)
+
+    private var savedHostsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("已配对电脑（一点秒连）", systemImage: "laptopcomputer.and.ipad")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.white.opacity(0.76))
+                Spacer()
+                Button {
+                    hostStore.probeAll()
+                } label: {
+                    Label("测速", systemImage: "arrow.clockwise")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(RCTheme.brandStart)
+                }
+                .buttonStyle(.plain)
+            }
+
+            VStack(spacing: 10) {
+                ForEach(hostStore.hosts) { saved in
+                    let probe = hostStore.probeResults[saved.id]
+                    HStack(spacing: 14) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(RCTheme.brandGradient)
+                                .frame(width: 46, height: 46)
+                            Image(systemName: "desktopcomputer")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(saved.name)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+
+                            HStack(spacing: 6) {
+                                if !saved.lanIP.isEmpty {
+                                    routeChip(label: "LAN", rtt: probe?.lanRttMs)
+                                }
+                                if !saved.tailscaleIP.isEmpty {
+                                    routeChip(label: "Tailscale", rtt: probe?.tailscaleRttMs)
+                                }
+                            }
+                        }
+
+                        Spacer()
+
+                        Button {
+                            lanIP = saved.lanIP
+                            tailscaleIP = saved.tailscaleIP
+                            portText = String(saved.port)
+                            pin = saved.pin
+                            useHTTPS = saved.useHTTPS
+                            Task {
+                                await appState.connectSmart(
+                                    lanIP: saved.lanIP,
+                                    tailscaleIP: saved.tailscaleIP,
+                                    deviceNameHint: saved.name,
+                                    port: saved.port,
+                                    pin: saved.pin,
+                                    useHTTPS: saved.useHTTPS,
+                                    codec: codec,
+                                    maxWidth: maxWidth,
+                                    fps: fps,
+                                    quality: quality,
+                                    autoSceneProfile: autoSceneProfile
+                                )
+                            }
+                        } label: {
+                            Text("连接")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(RCTheme.brandGradient, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .disabled(appState.isConnecting)
+
+                        Button {
+                            hostStore.remove(id: saved.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(Color.white.opacity(0.38))
+                                .padding(6)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(13)
+                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 1))
+                }
+            }
+        }
+    }
+
+    private func routeChip(label: String, rtt: Int?) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(rtt != nil ? Color.green : Color.gray.opacity(0.5))
+                .frame(width: 6, height: 6)
+            Text(rtt != nil ? "\(label) \(rtt!)ms" : "\(label) 离线")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(rtt != nil ? Color.white.opacity(0.88) : Color.white.opacity(0.45))
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Color.white.opacity(0.07), in: Capsule())
+    }
+
     private var compactBrandHeader: some View {
         VStack(spacing: 14) {
             Image("BrandIcon")
                 .resizable()
                 .interpolation(.high)
                 .scaledToFit()
-                .frame(width: 82, height: 82)
+                .frame(width: 80, height: 80)
                 .shadow(color: RCTheme.brandEnd.opacity(0.55), radius: 24, x: 0, y: 10)
 
             VStack(spacing: 5) {
@@ -240,14 +379,14 @@ struct ConnectView: View {
                     Text("RemoteC")
                         .font(.system(size: 30, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
-                    Text("120Hz")
+                    Text("v3.0")
                         .font(.caption2.weight(.heavy))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(RCTheme.brandGradient, in: Capsule())
                         .foregroundStyle(.white)
                 }
-                Text("原生零丢包通道 · Apple 硬件解码直出")
+                Text("局域网 + Tailscale 双路自动优选 · 120Hz 原生串流")
                     .font(.subheadline)
                     .foregroundStyle(Color.white.opacity(0.62))
             }
@@ -295,6 +434,7 @@ struct ConnectView: View {
                         maxWidth = preset.maxWidth
                         fps = preset.fps
                         quality = preset.quality
+                        autoSceneProfile = preset.autoScene
                     }
                 } label: {
                     VStack(alignment: .leading, spacing: 6) {
@@ -346,13 +486,13 @@ struct ConnectView: View {
     // MARK: - Right Glassmorphic Connection Card
 
     private var connectFormCard: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("连接到 Windows 电脑")
+                    Text("新设备连接 / 扫码配对")
                         .font(.title3.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("扫码秒连，或点击下方自动发现的局域网电脑")
+                    Text("扫码自动绑定局域网 + Tailscale 双地址")
                         .font(.caption)
                         .foregroundStyle(Color.white.opacity(0.58))
                 }
@@ -375,21 +515,22 @@ struct ConnectView: View {
                 .buttonStyle(.plain)
             }
 
-            // Moonlight-style automatic LAN PC Discovery bar
+            // Automatic LAN Discovery bar
             if !discovery.hosts.isEmpty {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 6) {
                         Circle().fill(Color.green).frame(width: 7, height: 7)
-                        Text("局域网已发现 \(discovery.hosts.count) 台电脑（点击填入）")
+                        Text("局域网已发现 \(discovery.hosts.count) 台电脑（点击填入双地址）")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Color.green.opacity(0.92))
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(discovery.hosts) { item in
-                                let selected = host == item.ip
+                                let selected = lanIP == item.ip
                                 Button {
-                                    host = item.ip
+                                    lanIP = item.ip
+                                    if !item.tailscaleIP.isEmpty { tailscaleIP = item.tailscaleIP }
                                     portText = String(item.httpPort)
                                     useHTTPS = item.useHTTPS
                                 } label: {
@@ -400,7 +541,7 @@ struct ConnectView: View {
                                             Text(item.deviceName)
                                                 .font(.caption.weight(.bold))
                                                 .foregroundStyle(.white)
-                                            Text(item.ip)
+                                            Text(item.tailscaleIP.isEmpty ? item.ip : "\(item.ip) · TS")
                                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                                                 .foregroundStyle(Color.white.opacity(0.65))
                                         }
@@ -423,42 +564,64 @@ struct ConnectView: View {
                 }
             }
 
-            // Host IP + Port
+            // Dual-Path IP Inputs: LAN IP + Port + Tailscale IP
             VStack(alignment: .leading, spacing: 8) {
-                Text("电脑 IP 与端口")
+                Text("局域网 IP 与端口")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.white.opacity(0.62))
 
                 HStack(spacing: 10) {
                     HStack(spacing: 10) {
-                        Image(systemName: "network")
+                        Image(systemName: "wifi")
                             .foregroundStyle(RCTheme.brandStart)
                             .font(.subheadline)
-                        TextField("10.110.163.80", text: $host)
-                            .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                        TextField("10.110.163.80", text: $lanIP)
+                            .font(.system(size: 15, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.white)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 14)
-                    .background(RCTheme.fieldSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(RCTheme.hairline, lineWidth: 1))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 13)
+                    .background(RCTheme.fieldSurface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(RCTheme.hairline, lineWidth: 1))
 
                     TextField("8765", text: $portText)
-                        .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                         .keyboardType(.numberPad)
-                        .frame(width: 78)
-                        .padding(.vertical, 14)
-                        .background(RCTheme.fieldSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(RCTheme.hairline, lineWidth: 1))
+                        .frame(width: 76)
+                        .padding(.vertical, 13)
+                        .background(RCTheme.fieldSurface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(RCTheme.hairline, lineWidth: 1))
                 }
             }
 
-            // 6-Digit PIN Field with visibility toggle
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Tailscale 外网专线 IP（外出 5G 自动切换）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color(red: 0.45, green: 0.80, blue: 1.0))
+
+                HStack(spacing: 10) {
+                    Image(systemName: "globe")
+                        .foregroundStyle(.cyan)
+                        .font(.subheadline)
+                    TextField("100.115.207.36（选填，扫码自动填入）", text: $tailscaleIP)
+                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 13)
+                .background(RCTheme.fieldSurface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(Color.cyan.opacity(0.25), lineWidth: 1))
+            }
+
+            // 6-Digit PIN Field
             VStack(alignment: .leading, spacing: 8) {
                 Text("访问 PIN 密码")
                     .font(.caption.weight(.semibold))
@@ -489,13 +652,13 @@ struct ConnectView: View {
                             .font(.subheadline)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 14)
-                .background(RCTheme.fieldSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(RCTheme.hairline, lineWidth: 1))
+                .padding(.horizontal, 13)
+                .padding(.vertical, 13)
+                .background(RCTheme.fieldSurface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(RCTheme.hairline, lineWidth: 1))
             }
 
-            // Active stream summary pill + Advanced toggle
+            // Advanced toggle
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showAdvanced.toggle()
@@ -504,7 +667,7 @@ struct ConnectView: View {
                 HStack {
                     Image(systemName: "slider.horizontal.3")
                         .foregroundStyle(RCTheme.brandStart)
-                    Text("当前参数：\(codec == .hevc ? "HEVC" : "H.264") · \(maxWidth == 0 ? "原生 2.8K" : "\(maxWidth)p") · \(fps) FPS")
+                    Text(autoSceneProfile ? "模式：智能场景分档 (局域网 2240p / 外网 1920p)" : "手动：\(codec == .hevc ? "HEVC" : "H.264") · \(maxWidth == 0 ? "原生 2.8K" : "\(maxWidth)p") · \(fps) FPS")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Color.white.opacity(0.78))
                     Spacer()
@@ -512,8 +675,8 @@ struct ConnectView: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Color.white.opacity(0.5))
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
                 .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.07), lineWidth: 1))
             }
@@ -521,6 +684,10 @@ struct ConnectView: View {
 
             if showAdvanced {
                 VStack(alignment: .leading, spacing: 12) {
+                    Toggle("根据局域网/外网延迟自动选择最佳清晰度与帧率", isOn: $autoSceneProfile)
+                        .font(.caption.weight(.medium))
+                        .tint(RCTheme.brandStart)
+
                     VStack(alignment: .leading, spacing: 6) {
                         Text("硬件编码格式").font(.caption2).foregroundStyle(Color.white.opacity(0.55))
                         Picker("编码", selection: $codecRaw) {
@@ -532,7 +699,7 @@ struct ConnectView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("输出分辨率").font(.caption2).foregroundStyle(Color.white.opacity(0.55))
+                        Text("手动分辨率").font(.caption2).foregroundStyle(Color.white.opacity(0.55))
                         Picker("分辨率", selection: $maxWidth) {
                             Text("原生 2.8K").tag(0)
                             Text("2240").tag(2240)
@@ -552,12 +719,9 @@ struct ConnectView: View {
                         .pickerStyle(.segmented)
                     }
 
-                    Toggle(isOn: $useHTTPS) {
-                        Text("启用 HTTPS TLS 加密鉴权")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Color.white.opacity(0.82))
-                    }
-                    .tint(RCTheme.brandStart)
+                    Toggle("启用 HTTPS TLS 加密鉴权", isOn: $useHTTPS)
+                        .font(.caption.weight(.medium))
+                        .tint(RCTheme.brandStart)
                 }
                 .padding(14)
                 .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -578,19 +742,21 @@ struct ConnectView: View {
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.red.opacity(0.28), lineWidth: 1))
             }
 
-            // Primary CTA Button
+            // Primary CTA Button with live route-racing progress
             Button {
                 let port = Int(portText) ?? 8765
                 Task {
-                    await appState.connect(
-                        host: host,
+                    await appState.connectSmart(
+                        lanIP: lanIP,
+                        tailscaleIP: tailscaleIP,
                         port: port,
                         pin: pin,
                         useHTTPS: useHTTPS,
                         codec: codec,
                         maxWidth: maxWidth,
                         fps: fps,
-                        quality: quality
+                        quality: quality,
+                        autoSceneProfile: autoSceneProfile
                     )
                 }
             } label: {
@@ -601,8 +767,9 @@ struct ConnectView: View {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 15, weight: .bold))
                     }
-                    Text(appState.isConnecting ? "正在建立极速通道..." : "立即连接电脑")
-                        .font(.system(size: 16, weight: .bold))
+                    Text(appState.isConnecting ? (appState.connectStage.isEmpty ? "正在智能选路连接..." : appState.connectStage) : "智能优选连接电脑")
+                        .font(.system(size: 15.5, weight: .bold))
+                        .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 16)
@@ -610,10 +777,10 @@ struct ConnectView: View {
                 .foregroundStyle(.white)
                 .shadow(color: RCTheme.brandEnd.opacity(0.45), radius: 18, x: 0, y: 8)
             }
-            .disabled(appState.isConnecting || host.isEmpty || pin.isEmpty)
-            .opacity(appState.isConnecting || host.isEmpty || pin.isEmpty ? 0.55 : 1.0)
+            .disabled(appState.isConnecting || (lanIP.isEmpty && tailscaleIP.isEmpty) || pin.isEmpty)
+            .opacity(appState.isConnecting || (lanIP.isEmpty && tailscaleIP.isEmpty) || pin.isEmpty ? 0.55 : 1.0)
         }
-        .padding(26)
+        .padding(24)
         .background(
             RCTheme.cardSurface.opacity(0.88),
             in: RoundedRectangle(cornerRadius: 28, style: .continuous)

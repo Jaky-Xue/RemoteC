@@ -4,6 +4,8 @@ import UIKit
 
 struct ParsedPairingQR {
     let host: String
+    let tailscaleIP: String
+    let deviceName: String
     let port: Int
     let pin: String?
     let useHTTPS: Bool
@@ -12,18 +14,21 @@ struct ParsedPairingQR {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let comps = URLComponents(string: trimmed) else { return nil }
 
-        // Format 1: remotec://pair?host=10.110.163.80&port=8765&pin=719303&https=1
+        // Format 1: remotec://pair?host=10.110.163.80&ts=100.115.207.36&port=8765&pin=719303&name=bocuiniao&https=1
         if comps.scheme?.lowercased() == "remotec" {
             let items = comps.queryItems ?? []
             let map = Dictionary(uniqueKeysWithValues: items.compactMap { item -> (String, String)? in
                 guard let v = item.value else { return nil }
                 return (item.name.lowercased(), v)
             })
-            guard let host = map["host"], !host.isEmpty else { return nil }
+            let host = map["host"] ?? ""
+            let ts = map["ts"] ?? ""
+            guard !host.isEmpty || !ts.isEmpty else { return nil }
             let port = Int(map["port"] ?? "8765") ?? 8765
             let pin = map["pin"]
+            let name = map["name"] ?? (host.isEmpty ? ts : host)
             let https = (map["https"] ?? "1") != "0"
-            return ParsedPairingQR(host: host, port: port, pin: pin, useHTTPS: https)
+            return ParsedPairingQR(host: host, tailscaleIP: ts, deviceName: name, port: port, pin: pin, useHTTPS: https)
         }
 
         // Format 2: https://10.110.163.80:8765/?pin=719303
@@ -31,7 +36,8 @@ struct ParsedPairingQR {
            let host = comps.host, !host.isEmpty {
             let port = comps.port ?? 8765
             let pin = comps.queryItems?.first(where: { $0.name.lowercased() == "pin" })?.value
-            return ParsedPairingQR(host: host, port: port, pin: pin, useHTTPS: scheme == "https")
+            let ts = comps.queryItems?.first(where: { $0.name.lowercased() == "ts" })?.value ?? ""
+            return ParsedPairingQR(host: host, tailscaleIP: ts, deviceName: host, port: port, pin: pin, useHTTPS: scheme == "https")
         }
 
         return nil
