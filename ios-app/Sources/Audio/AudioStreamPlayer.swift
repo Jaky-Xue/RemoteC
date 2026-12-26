@@ -150,7 +150,8 @@ final class AudioStreamPlayer: ObservableObject {
             let ch = UInt32(obj["channels"] as? Int ?? 2)
             setupEngine(sampleRate: sr, channels: ch)
             let dev = (obj["device_name"] as? String) ?? "电脑音频"
-            DispatchQueue.main.async { self.statusText = "\(dev) (\(useADPCM ? "ADPCM 192k" : "PCM"))" }
+            let modeLabel = useADPCM ? "ADPCM 192k" : "PCM"
+            DispatchQueue.main.async { self.statusText = "\(dev) (\(modeLabel))" }
         } else if type == "audio_error" {
             let msg = (obj["message"] as? String) ?? "电脑音频不可用"
             DispatchQueue.main.async { self.statusText = msg }
