@@ -42,13 +42,21 @@ hiddenimports = [
     "server.tls_util",
 ]
 
-# Bundle compiled web frontend if present
+# Bundle compiled web frontend, desktop WebView2 UI, and brand icons
 static_dir = ROOT / "server" / "static"
 if static_dir.exists():
     datas.append((str(static_dir), "server/static"))
 
-# Collect native C/FFmpeg/DXGI/TurboJPEG/WASAPI extensions cleanly
-for pkg in ("av", "dxcam_cpp", "simplejpeg", "pyaudiowpatch", "mss", "qrcode"):
+desktop_ui = ROOT / "server" / "desktop_ui.html"
+if desktop_ui.exists():
+    datas.append((str(desktop_ui), "server"))
+
+assets_dir = ROOT / "assets"
+if assets_dir.exists():
+    datas.append((str(assets_dir), "assets"))
+
+# Collect native C/FFmpeg/DXGI/TurboJPEG/WASAPI/WebView2 extensions cleanly
+for pkg in ("av", "dxcam_cpp", "simplejpeg", "pyaudiowpatch", "mss", "qrcode", "webview", "pythonnet", "clr_loader"):
     try:
         d, b, h = collect_all(pkg)
         datas += d
@@ -81,6 +89,7 @@ exe = EXE(
     a.datas,
     [],
     name="RemoteC",
+    icon=str(ROOT / "assets" / "remotec.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

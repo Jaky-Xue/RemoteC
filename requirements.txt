@@ -12,3 +12,4 @@ python-multipart>=0.0.12
 pyaudiowpatch>=0.2.12.6
 pycaw>=20240210
 comtypes>=1.4.0
+pywebview>=5.3.0
