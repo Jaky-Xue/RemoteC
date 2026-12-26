@@ -241,14 +241,14 @@ class RemoteCDesktopController:
         self._icon_uri: str = _load_icon_data_uri()
         self._qr_uri: str = self._build_pair_qr()
 
-    def _build_pair_qr(self) -> str:
-        pair_url = f"remotec://pair?host={self.lan_ip}&port={self.cfg.port}&pin={self.cfg.pin}&https=1"
-        return _make_qr_data_uri(pair_url)
-
         self._uvicorn_server: Optional[uvicorn.Server] = None
         self._server_thread: Optional[threading.Thread] = None
         self._window: Any = None
         self._is_fullscreen: bool = False
+
+    def _build_pair_qr(self) -> str:
+        pair_url = f"remotec://pair?host={self.lan_ip}&port={self.cfg.port}&pin={self.cfg.pin}&https=1"
+        return _make_qr_data_uri(pair_url)
 
     def attach_window(self, window: Any) -> None:
         self._window = window
