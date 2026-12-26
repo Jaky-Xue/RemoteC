@@ -22,19 +22,6 @@ final class HardwareVideoRenderer {
         let layer = AVSampleBufferDisplayLayer()
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = UIColor.black.cgColor
-
-        // Attach a live host-clock timebase so DisplayImmediately never stalls waiting for PTS!
-        var timebase: CMTimebase?
-        if CMTimebaseCreateWithSourceClock(
-            allocator: kCFAllocatorDefault,
-            sourceClock: CMClockGetHostTimeClock(),
-            timebaseOut: &timebase
-        ) == noErr, let tb = timebase {
-            CMTimebaseSetTime(tb, time: .zero)
-            CMTimebaseSetRate(tb, rate: 1.0)
-            layer.controlTimebase = tb
-        }
-
         self.displayLayer = layer
     }
 
@@ -84,7 +71,7 @@ final class HardwareVideoRenderer {
                 }
             }
 
-            guard let sampleBuffer = self.makeSampleBuffer(data: data, formatDesc: desc) else {
+            guard let sampleBuffer = self.makeSampleBuffer(data: data, formatDesc: desc, isKeyframe: isKeyframe) else {
                 return
             }
 
@@ -126,7 +113,6 @@ final class HardwareVideoRenderer {
                         parameterSetPointers: ptrs,
                         parameterSetSizes: sizeBase,
                         nalUnitHeaderLength: 4,
-                        extensions: nil,
                         formatDescriptionOut: &desc
                     )
                 }
@@ -137,7 +123,8 @@ final class HardwareVideoRenderer {
 
     private func makeSampleBuffer(
         data: Data,
-        formatDesc: CMVideoFormatDescription
+        formatDesc: CMVideoFormatDescription,
+        isKeyframe: Bool
     ) -> CMSampleBuffer? {
         let length = data.count
         guard length > 4 else { return nil }
@@ -167,12 +154,9 @@ final class HardwareVideoRenderer {
         }
         guard status2 == kCMBlockBufferNoErr else { return nil }
 
-        // PTS = .zero + DisplayImmediately = true guarantees zero-latency presentation on iOS!
-        var timing = CMSampleTimingInfo(
-            duration: CMTime.invalid,
-            presentationTimeStamp: CMTime.zero,
-            decodeTimeStamp: CMTime.invalid
-        )
+        // Moonlight-proven zero-latency iOS presentation: omit timing entries (count=0)
+        // and mark DisplayImmediately=true so AVSampleBufferDisplayLayer renders every frame
+        // on the very next 120Hz V-Sync with zero PTS/timebase stalling.
         var sampleSize = length
         var sampleBuffer: CMSampleBuffer?
         let status3 = CMSampleBufferCreateReady(
@@ -180,8 +164,8 @@ final class HardwareVideoRenderer {
             dataBuffer: block,
             formatDescription: formatDesc,
             sampleCount: 1,
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing,
+            sampleTimingEntryCount: 0,
+            sampleTimingArray: nil,
             sampleSizeEntryCount: 1,
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sampleBuffer
@@ -195,11 +179,13 @@ final class HardwareVideoRenderer {
                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
             )
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DoNotDisplay).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanFalse).toOpaque()
-            )
+            if !isKeyframe {
+                CFDictionarySetValue(
+                    dict,
+                    Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                )
+            }
         }
         return sb
     }
