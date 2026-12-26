@@ -90,6 +90,13 @@ try {
     } else {
         Write-Host "  [OK] UDP 8766 firewall rule already exists." -ForegroundColor Green
     }
+    $ruleTcpNative = "RemoteC Native Stream (TCP 8767)"
+    if (-not (Get-NetFirewallRule -DisplayName $ruleTcpNative -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -DisplayName $ruleTcpNative -Direction Inbound -Protocol TCP -LocalPort 8767 -Action Allow | Out-Null
+        Write-Host "  [OK] TCP 8767 firewall rule added." -ForegroundColor Green
+    } else {
+        Write-Host "  [OK] TCP 8767 firewall rule already exists." -ForegroundColor Green
+    }
 
     # 3. Ensure config & TLS cert exist before starting background service
     Write-Host "[3/4] Ensuring config & TLS certificate..." -ForegroundColor Cyan

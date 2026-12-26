@@ -5,6 +5,7 @@ import UIKit
 enum RCPacketType: UInt8 {
     case videoConfig = 0x01
     case videoSlice  = 0x02
+    case videoFrame  = 0x03
 
     case hello       = 0x10
     case pong        = 0x11

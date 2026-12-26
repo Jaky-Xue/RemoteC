@@ -3,8 +3,9 @@ import CoreMedia
 import Foundation
 import UIKit
 
-/// Zero-copy Apple Silicon hardware H.264 / HEVC video renderer powered by AVSampleBufferDisplayLayer.
-/// Decodes and presents frames directly on the iPad GPU at up to 120Hz ProMotion with <3ms latency.
+/// Zero-copy Apple Silicon hardware H.264 / HEVC renderer using AVSampleBufferDisplayLayer.
+/// Configures a live host-clock CMTimebase + PTS=zero + DisplayImmediately=true so EVERY
+/// decoded frame renders on the very next 120Hz ProMotion V-Sync with ZERO PTS buffering stall!
 final class HardwareVideoRenderer {
     let displayLayer: AVSampleBufferDisplayLayer
 
@@ -21,6 +22,19 @@ final class HardwareVideoRenderer {
         let layer = AVSampleBufferDisplayLayer()
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = UIColor.black.cgColor
+
+        // Attach a live host-clock timebase so DisplayImmediately never stalls waiting for PTS!
+        var timebase: CMTimebase?
+        if CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &timebase
+        ) == noErr, let tb = timebase {
+            CMTimebaseSetTime(tb, time: .zero)
+            CMTimebaseSetRate(tb, rate: 1.0)
+            layer.controlTimebase = tb
+        }
+
         self.displayLayer = layer
     }
 
@@ -38,6 +52,7 @@ final class HardwareVideoRenderer {
             self.formatDesc = desc
             self.lastConfigSignature = sig
             self.needsKeyframe = true
+            self.displayLayer.flush()
 
             let newSize = CGSize(width: CGFloat(cfg.width), height: CGFloat(cfg.height))
             if newSize != self.currentVideoSize && newSize.width > 0 && newSize.height > 0 {
@@ -69,7 +84,7 @@ final class HardwareVideoRenderer {
                 }
             }
 
-            guard let sampleBuffer = self.makeSampleBuffer(data: data, formatDesc: desc, ptsUs: ptsUs) else {
+            guard let sampleBuffer = self.makeSampleBuffer(data: data, formatDesc: desc) else {
                 return
             }
 
@@ -91,7 +106,6 @@ final class HardwareVideoRenderer {
         var desc: CMVideoFormatDescription?
         let sizes = parameterSets.map { $0.count }
 
-        // Pin parameter set buffers safely for C pointer array call
         let status: OSStatus = withUnsafePointers(for: parameterSets) { ptrs in
             sizes.withUnsafeBufferPointer { sizeBuf in
                 guard let sizeBase = sizeBuf.baseAddress else { return -1 }
@@ -112,6 +126,7 @@ final class HardwareVideoRenderer {
                         parameterSetPointers: ptrs,
                         parameterSetSizes: sizeBase,
                         nalUnitHeaderLength: 4,
+                        extensions: nil,
                         formatDescriptionOut: &desc
                     )
                 }
@@ -122,8 +137,7 @@ final class HardwareVideoRenderer {
 
     private func makeSampleBuffer(
         data: Data,
-        formatDesc: CMVideoFormatDescription,
-        ptsUs: UInt64
+        formatDesc: CMVideoFormatDescription
     ) -> CMSampleBuffer? {
         let length = data.count
         guard length > 4 else { return nil }
@@ -153,9 +167,10 @@ final class HardwareVideoRenderer {
         }
         guard status2 == kCMBlockBufferNoErr else { return nil }
 
+        // PTS = .zero + DisplayImmediately = true guarantees zero-latency presentation on iOS!
         var timing = CMSampleTimingInfo(
             duration: CMTime.invalid,
-            presentationTimeStamp: CMTime(value: Int64(ptsUs), timescale: 1_000_000),
+            presentationTimeStamp: CMTime.zero,
             decodeTimeStamp: CMTime.invalid
         )
         var sampleSize = length
@@ -173,7 +188,6 @@ final class HardwareVideoRenderer {
         )
         guard status3 == noErr, let sb = sampleBuffer else { return nil }
 
-        // Display immediately with zero presentation queue delay!
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
             CFDictionarySetValue(

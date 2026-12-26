@@ -200,14 +200,12 @@ class H264StreamEncoder:
     @staticmethod
     def quality_to_bitrate(quality: int, fps: int, width: int = 2880, is_hevc: bool = False) -> int:
         q = max(50, min(95, int(quality)))
-        base_mbps = 10.0 + ((q - 50) / 45.0) * 22.0
+        base_mbps = 8.0 + ((q - 50) / 45.0) * 14.0  # 8..22 Mbps at 1920p
         if width >= 2400:
-            base_mbps *= 1.35
-        if fps > 60:
-            base_mbps *= 1.15
+            base_mbps *= 1.25  # ~25-28 Mbps for crisp 2.8K H.264 without Wi-Fi bursts
         if is_hevc:
-            base_mbps *= 0.72  # HEVC achieves equal/better clarity at ~72% bitrate
-        return int(min(45.0, base_mbps) * 1_000_000)
+            base_mbps *= 0.72  # ~18-20 Mbps for crystal-clear 2.8K HEVC
+        return int(min(30.0, base_mbps) * 1_000_000)
 
     @staticmethod
     def quality_to_crf(quality: int) -> int:

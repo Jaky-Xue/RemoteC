@@ -10,6 +10,7 @@ struct NativeSessionResponse: Decodable {
     let ok: Bool
     let session_id: UInt32
     let udp_port: UInt16
+    let tcp_port: UInt16?
     let device_name: String
     let codec: String
     let fps: Int
@@ -18,6 +19,7 @@ struct NativeSessionResponse: Decodable {
 
     var sessionId: UInt32 { session_id }
     var udpPort: UInt16 { udp_port }
+    var tcpPort: UInt16 { tcp_port ?? 8767 }
     var deviceName: String { device_name }
 }
 

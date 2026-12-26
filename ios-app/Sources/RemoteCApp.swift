@@ -60,6 +60,7 @@ final class AppViewModel: ObservableObject {
                 token: auth.token,
                 sessionId: native.sessionId,
                 udpPort: native.udpPort,
+                tcpPort: native.tcpPort,
                 deviceName: native.deviceName,
                 codec: codec,
                 maxWidth: maxWidth,
@@ -84,6 +85,7 @@ struct ActiveConnection: Identifiable {
     let token: String
     let sessionId: UInt32
     let udpPort: UInt16
+    let tcpPort: UInt16
     let deviceName: String
     var codec: VideoCodecChoice
     var maxWidth: Int

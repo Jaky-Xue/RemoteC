@@ -26,6 +26,7 @@ class AppConfig:
     host: str = "0.0.0.0"
     port: int = 8765
     udp_port: int = 8766
+    native_tcp_port: int = 8767
     pin: str = ""
     secret_key: str = ""
     token_ttl_hours: int = 72

@@ -109,6 +109,9 @@ if (-not (Get-NetFirewallRule -DisplayName "RemoteC Server (TCP 8765)" -ErrorAct
 if (-not (Get-NetFirewallRule -DisplayName "RemoteC Native UDP (UDP 8766)" -ErrorAction SilentlyContinue)) {{
     New-NetFirewallRule -DisplayName "RemoteC Native UDP (UDP 8766)" -Direction Inbound -Protocol UDP -LocalPort 8766 -Action Allow | Out-Null
 }}
+if (-not (Get-NetFirewallRule -DisplayName "RemoteC Native Stream (TCP 8767)" -ErrorAction SilentlyContinue)) {{
+    New-NetFirewallRule -DisplayName "RemoteC Native Stream (TCP 8767)" -Direction Inbound -Protocol TCP -LocalPort 8767 -Action Allow | Out-Null
+}}
 
 Write-Host "[3/3] Registering & starting NT AUTHORITY\SYSTEM Service..." -ForegroundColor Cyan
 $action = New-ScheduledTaskAction -Execute $ExePath -Argument $LaunchArgs -WorkingDirectory $RootDir

@@ -27,6 +27,7 @@ hiddenimports = [
     "pycaw.pycaw",
     "server.main",
     "server.session_launcher",
+    "server.native_stream",
     "server.udp_streamer",
     "server.h264_encoder",
     "server.screen_capture",

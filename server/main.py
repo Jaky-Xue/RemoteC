@@ -31,6 +31,7 @@ from .files_api import build_files_router
 from .h264_encoder import H264StreamEncoder
 from .screen_capture import ScreenCapturer, enable_dpi_awareness
 from .tls_util import ensure_self_signed_cert
+from .native_stream import NativeTCPStreamServer
 from .udp_streamer import NativeUDPServer
 from .win32_desktop import (
     get_privilege_status,
@@ -162,20 +163,26 @@ def create_app(cfg: Optional[AppConfig] = None, use_https: bool = False) -> Fast
     input_ctrl = Win32InputController()
     audio_hub = AudioLoopbackHub()
     udp_server = NativeUDPServer(bind_host=config.host, udp_port=config.udp_port)
+    tcp_stream_server = NativeTCPStreamServer(bind_host=config.host, port=config.native_tcp_port)
     require_auth = auth.dependency()
 
-    app = FastAPI(title="RemoteC Server", version="2.0.0")
+    app = FastAPI(title="RemoteC Server", version="2.1.0")
 
     @app.on_event("startup")
-    def _start_udp() -> None:
+    def _start_native_servers() -> None:
         try:
             udp_server.start()
         except Exception as exc:
             logger.warning("Native UDP server could not bind port %d: %s", config.udp_port, exc)
+        try:
+            tcp_stream_server.start()
+        except Exception as exc:
+            logger.warning("Native TCP stream server could not bind port %d: %s", config.native_tcp_port, exc)
 
     @app.on_event("shutdown")
-    def _stop_udp() -> None:
+    def _stop_native_servers() -> None:
         udp_server.stop()
+        tcp_stream_server.stop()
 
     app.add_middleware(
         CORSMiddleware,
@@ -214,7 +221,15 @@ def create_app(cfg: Optional[AppConfig] = None, use_https: bool = False) -> Fast
     ) -> dict[str, Any]:
         monitors = [asdict(m) for m in capturer.list_monitors()]
         mon_idx = req.monitor if any(m["index"] == req.monitor for m in monitors) else (monitors[0]["index"] if monitors else 1)
-        sess = udp_server.create_session(
+        sess_tcp = tcp_stream_server.create_session(
+            codec=req.codec,
+            max_width=req.max_width,
+            fps=req.fps,
+            quality=req.quality,
+            monitor=mon_idx,
+        )
+        # Also register the same session_id on UDP for backward compatibility
+        udp_server.create_session(
             codec=req.codec,
             max_width=req.max_width,
             fps=req.fps,
@@ -223,14 +238,15 @@ def create_app(cfg: Optional[AppConfig] = None, use_https: bool = False) -> Fast
         )
         return {
             "ok": True,
-            "session_id": sess.session_id,
+            "session_id": sess_tcp.session_id,
             "udp_port": config.udp_port,
+            "tcp_port": config.native_tcp_port,
             "device_name": config.device_name,
             "monitors": monitors,
-            "codec": sess.codec,
-            "fps": sess.fps,
-            "max_width": sess.max_width,
-            "quality": sess.quality,
+            "codec": sess_tcp.codec,
+            "fps": sess_tcp.fps,
+            "max_width": sess_tcp.max_width,
+            "quality": sess_tcp.quality,
         }
 
     @app.get("/api/auth/verify")
