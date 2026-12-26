@@ -64,8 +64,8 @@ final class SavedHostStore: ObservableObject {
 
     init() {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 2.2
-        cfg.timeoutIntervalForResource = 2.5
+        cfg.timeoutIntervalForRequest = 4.2
+        cfg.timeoutIntervalForResource = 4.5
         self.probeSession = URLSession(configuration: cfg, delegate: RemoteCSessionDelegate(), delegateQueue: nil)
         load()
     }
@@ -190,7 +190,7 @@ final class SavedHostStore: ObservableObject {
         let scheme = useHTTPS ? "https" : "http"
         guard let url = URL(string: "\(scheme)://\(ip):\(port)/api/health") else { return nil }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 2.0
+        req.timeoutInterval = ip.hasPrefix("100.") ? 4.0 : 2.5
         let t0 = CFAbsoluteTimeGetCurrent()
         do {
             let (data, resp) = try await probeSession.data(for: req)

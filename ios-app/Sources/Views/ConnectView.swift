@@ -76,6 +76,11 @@ struct ConnectView: View {
     @AppStorage("rc_fps") private var fps = 120
     @AppStorage("rc_quality") private var quality = 88
     @AppStorage("rc_auto_scene") private var autoSceneProfile = true
+    @AppStorage("rc_route_mode") private var routeModeRaw = RouteModeChoice.auto.rawValue
+
+    private var routeMode: RouteModeChoice {
+        RouteModeChoice(rawValue: routeModeRaw) ?? .auto
+    }
 
     @StateObject private var discovery = LANDiscoveryClient()
     @State private var showPin = false
@@ -742,6 +747,14 @@ struct ConnectView: View {
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.red.opacity(0.28), lineWidth: 1))
             }
 
+            // Route Selector: Auto Dual-Path / LAN Only / Tailscale Only
+            Picker("连接路线", selection: $routeModeRaw) {
+                ForEach(RouteModeChoice.allCases) { m in
+                    Text(m.label).tag(m.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+
             // Primary CTA Button with live route-racing progress
             Button {
                 let port = Int(portText) ?? 8765
@@ -756,7 +769,8 @@ struct ConnectView: View {
                         maxWidth: maxWidth,
                         fps: fps,
                         quality: quality,
-                        autoSceneProfile: autoSceneProfile
+                        autoSceneProfile: autoSceneProfile,
+                        routeMode: routeMode
                     )
                 }
             } label: {
