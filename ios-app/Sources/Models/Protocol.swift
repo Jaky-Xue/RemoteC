@@ -198,7 +198,7 @@ enum RCProtocol {
 extension Data {
     mutating func appendLE<T: FixedWidthInteger>(_ value: T) {
         var le = value.littleEndian
-        withUnsafeBytes(of: &le) { append(contentsOf: $0) }
+        Swift.withUnsafeBytes(of: &le) { append(contentsOf: $0) }
     }
 
     mutating func appendLE(_ value: Float) {
