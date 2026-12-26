@@ -173,6 +173,8 @@ class ScreenCapturer:
         self._needs_crisp_refine: bool = False
         self._last_motion_time: float = 0.0
         self._last_desktop_name: str = "Default"
+        self._last_desk_check_t: float = 0.0
+        self._cached_desk_name: str = "Default"
         self._hdr_linear_detected: Optional[bool] = None
 
     @property
@@ -309,7 +311,11 @@ class ScreenCapturer:
             self._hdr_linear_detected = None
             force = True
 
-        desk = get_input_desktop_name()
+        now_t = time.monotonic()
+        if force or (now_t - self._last_desk_check_t) >= 0.25:
+            self._cached_desk_name = get_input_desktop_name()
+            self._last_desk_check_t = now_t
+        desk = self._cached_desk_name
         if desk == "Winlogon":
             rgb = self._grab_mss_rgb(monitor_index)
             if rgb is None:
@@ -371,7 +377,11 @@ class ScreenCapturer:
             self._needs_crisp_refine = False
             force = True
 
-        desk = get_input_desktop_name()
+        now_t = time.monotonic()
+        if force or (now_t - self._last_desk_check_t) >= 0.25:
+            self._cached_desk_name = get_input_desktop_name()
+            self._last_desk_check_t = now_t
+        desk = self._cached_desk_name
         rgb: Optional[np.ndarray] = None
 
         if desk == "Locked":

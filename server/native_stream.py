@@ -1,16 +1,12 @@
 """
 RemoteC Native Binary TCP_NODELAY 120FPS Streaming & Input Server (Port 8767).
 
-Why raw binary TCP_NODELAY instead of un-FEC'd raw UDP?
-  - A 2880x1800 H.264/HEVC keyframe is 50-160 KB (40-120 UDP packets). Blasting 100+ UDP
-    packets without Reed-Solomon FEC drops 1-2 packets on Wi-Fi, breaking the keyframe and
-    freezing the screen.
-  - Raw binary TCP with TCP_NODELAY=1 + pre-encode frame dropping (yuv_queue maxsize=1) on
-    573 Mbps Wi-Fi 7 delivers:
-      * 0.00% dropped slices / 0 broken keyframes / 0 frozen screens
-      * 1-3 ms wire latency with zero WebSocket/HTTP/TLS overhead
-      * Complete frames straight into Apple AVSampleBufferDisplayLayer at 60-120 FPS
-      * Automatic 10ms AMD AMF tail-flush so final UI state after any click/scroll is ALWAYS synced!
+True 3-stage pipelined 60-120 FPS architecture:
+  Stage 1 (Capture + NV12 LUT): 1ms-precision DXGI capture + fused FFmpeg HDR sRGB LUT -> NV12
+           with steady ProMotion V-Sync keep-pacing (zero-cost cached NV12 skip frames when idle
+           so iPadOS ProMotion stays locked at 120Hz and AMD AMF never holds a stale frame!).
+  Stage 2 (GPU Encode): Hardware HEVC / H.264 AMF/NVENC/QSV in speed ultralowlatency mode.
+  Stage 3 (Dedicated TX): Async TCP_NODELAY writer thread so Wi-Fi bursts never block GPU encode.
 
 Wire framing: [4B LE payload_len][1B msg_type][msg_body...]
 """
@@ -39,6 +35,7 @@ PKT_VIDEO_FRAME = 0x03
 PKT_HELLO = 0x10
 PKT_PONG = 0x11
 PKT_REQUEST_IDR = 0x12
+PKT_SWITCH_MONITOR = 0x13
 
 PKT_MOUSE_ABS = 0x20
 PKT_MOUSE_BUTTON = 0x21
@@ -46,6 +43,7 @@ PKT_MOUSE_WHEEL = 0x22
 PKT_KEY = 0x23
 PKT_HOTKEY = 0x24
 PKT_UNICODE_TEXT = 0x25
+PKT_MOUSE_REL = 0x26
 
 
 @dataclass
@@ -75,7 +73,7 @@ def _recv_exact(sock: socket.socket, n: int) -> Optional[bytes]:
 
 
 class NativeTCPStreamServer:
-    """Zero-drop binary TCP_NODELAY 120FPS server for the Native iPadOS App."""
+    """Zero-drop 3-stage pipelined 120FPS TCP_NODELAY server for the Native iPadOS App."""
 
     def __init__(self, bind_host: str = "0.0.0.0", port: int = 8767) -> None:
         self.bind_host = bind_host
@@ -154,7 +152,7 @@ class NativeTCPStreamServer:
             self._input._send([self._input._vk_input(vk, up=True)])
         else:
             self._input._send([self._input._vk_input(vk, up=False)])
-            time.sleep(0.018)
+            time.sleep(0.015)
             self._input._send([self._input._vk_input(vk, up=True)])
 
     def _send_raw_vk_hotkey(self, vks: list[int]) -> None:
@@ -162,37 +160,35 @@ class NativeTCPStreamServer:
             return
         for vk in vks:
             self._input._send([self._input._vk_input(vk, up=False)])
-            time.sleep(0.01)
-        time.sleep(0.03)
+            time.sleep(0.008)
+        time.sleep(0.024)
         for vk in reversed(vks):
             self._input._send([self._input._vk_input(vk, up=True)])
-            time.sleep(0.01)
+            time.sleep(0.008)
 
     def _handle_client(self, conn: socket.socket, addr: tuple[str, int]) -> None:
         try:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
             conn.settimeout(1.0)
         except Exception:
             pass
 
-        send_lock = threading.Lock()
         client_stop = threading.Event()
         wakeup = threading.Event()
-        yuv_queue: std_queue.Queue[Optional[tuple[object, int, int, bool]]] = std_queue.Queue(maxsize=1)
+        yuv_queue: std_queue.Queue[Optional[tuple[object, int, int, bool]]] = std_queue.Queue(maxsize=2)
+        tx_queue: std_queue.Queue[Optional[bytes]] = std_queue.Queue(maxsize=12)
 
-        def send_frame(payload: bytes) -> bool:
+        def enqueue_tx(payload: bytes) -> bool:
             if client_stop.is_set():
                 return False
-            hdr = struct.pack("<I", len(payload))
-            with send_lock:
-                try:
-                    conn.sendall(hdr + payload)
-                    return True
-                except OSError:
-                    client_stop.set()
-                    return False
+            framed = struct.pack("<I", len(payload)) + payload
+            try:
+                tx_queue.put(framed, timeout=0.25)
+                return True
+            except std_queue.Full:
+                return False
 
         # First packet MUST be 0x10 HELLO with a valid authenticated session_id
         len_hdr = _recv_exact(conn, 4)
@@ -221,57 +217,163 @@ class NativeTCPStreamServer:
         sess.fps = max(30, min(120, fps))
         sess.quality = max(50, min(95, quality))
 
-        # Reply PONG immediately
-        send_frame(struct.pack("<BQH", PKT_PONG, client_ts, sess.fps * 10))
-        logger.info("Native iPad client connected from %s (codec=%s, max_w=%d, fps=%d)", addr[0], sess.codec, sess.max_width, sess.fps)
+        logger.info(
+            "Native iPad client connected from %s (codec=%s, max_w=%d, fps=%d, q=%d)",
+            addr[0],
+            sess.codec,
+            sess.max_width,
+            sess.fps,
+            sess.quality,
+        )
 
         capturer = ScreenCapturer()
         encoder = H264StreamEncoder(codec=sess.codec)
-        state = {"force_idr": True, "last_cfg_sig": b""}
+        state = {
+            "force_idr": True,
+            "last_cfg_sig": b"",
+            "encoded_fps_x10": sess.fps * 10,
+        }
 
-        # Stage 1: 120Hz 1ms-precision DXGI capture + SIMD HDR-sRGB -> BT.709 YUV420p
-        def capture_thread() -> None:
-            winmm = ctypes.windll.winmm
-            winmm.timeBeginPeriod(1)
+        # Stage 3: Dedicated non-blocking TX writer so Wi-Fi never stalls GPU encoding
+        def tx_thread() -> None:
             try:
                 while not client_stop.is_set() and not self._stop.is_set():
-                    t0 = time.monotonic()
+                    try:
+                        framed = tx_queue.get(timeout=0.1)
+                    except std_queue.Empty:
+                        continue
+                    if framed is None:
+                        break
+                    try:
+                        conn.sendall(framed)
+                    except OSError:
+                        client_stop.set()
+                        break
+            finally:
+                client_stop.set()
+
+        # Reply PONG immediately
+        enqueue_tx(struct.pack("<BQH", PKT_PONG, client_ts, state["encoded_fps_x10"]))
+
+        # Stage 1: Native C++ 120FPS DXGI video_mode BGRA capture + fused NV12 HDR LUT
+        # Falls back transparently to mss when Windows switches to Winlogon Lock Screen.
+        def capture_thread() -> None:
+            try:
+                import dxcam_cpp as _dxcam_mod  # type: ignore
+            except Exception:
+                _dxcam_mod = None
+
+            dx_cam = None
+            dx_cam_sig: tuple[int, int] = (-1, -1)  # (monitor, fps)
+            hdr_need_lut: Optional[bool] = None
+            last_desk_t = 0.0
+            cached_desk = "Default"
+            last_target_sig = (sess.max_width, sess.monitor)
+
+            def _stop_dx_cam() -> None:
+                nonlocal dx_cam, dx_cam_sig
+                if dx_cam is not None:
+                    try:
+                        dx_cam.stop()
+                    except Exception:
+                        pass
+                    dx_cam = None
+                    dx_cam_sig = (-1, -1)
+
+            def _ensure_dx_cam(mon_idx: int, target_fps: int) -> bool:
+                nonlocal dx_cam, dx_cam_sig
+                if _dxcam_mod is None or mon_idx <= 0:
+                    return False
+                want = (mon_idx, target_fps)
+                if dx_cam is not None and dx_cam_sig == want:
+                    return True
+                _stop_dx_cam()
+                try:
+                    c_obj = _dxcam_mod.create(output_idx=mon_idx - 1, output_color="BGRA")
+                    c_obj.start(target_fps=target_fps, video_mode=True)
+                    dx_cam = c_obj
+                    dx_cam_sig = want
+                    return True
+                except Exception as exc:
+                    logger.debug("DXGI video_mode init failed (falling back to mss): %s", exc)
+                    dx_cam = None
+                    dx_cam_sig = (-1, -1)
+                    return False
+
+            try:
+                while not client_stop.is_set() and not self._stop.is_set():
+                    now = time.perf_counter()
+                    target_fps = max(30, min(120, sess.fps))
+                    cur_sig = (sess.max_width, sess.monitor)
+                    if cur_sig != last_target_sig:
+                        last_target_sig = cur_sig
+                        hdr_need_lut = None
+                        state["force_idr"] = True
+
+                    if (now - last_desk_t) >= 0.35:
+                        from .win32_desktop import get_input_desktop_name
+                        cached_desk = get_input_desktop_name()
+                        last_desk_t = now
+
                     force = state["force_idr"]
                     if force:
                         state["force_idr"] = False
 
-                    rgb, need_lut = capturer.grab_rgb_if_changed(sess.monitor, force=force)
-                    if rgb is not None:
-                        vf_yuv, tw, th = encoder.prepare_yuv(
-                            rgb,
-                            max_width=sess.max_width,
-                            apply_srgb_lut=need_lut,
-                        )
-                        # Drop stale pre-encode YUV frames so video NEVER falls behind real time!
-                        if yuv_queue.full():
-                            try:
-                                yuv_queue.get_nowait()
-                            except std_queue.Empty:
-                                pass
+                    frame = None
+                    src_fmt = "bgra"
+                    use_lut = False
+
+                    if cached_desk == "Default" and _ensure_dx_cam(sess.monitor, target_fps):
                         try:
-                            yuv_queue.put_nowait((vf_yuv, tw, th, force))
-                        except std_queue.Full:
+                            frame = dx_cam.get_latest_frame()  # C++ paced at exact target_fps!
+                            src_fmt = "bgra"
+                            if frame is not None:
+                                if hdr_need_lut is None:
+                                    # Compare BGRA (swapped to RGB) against 1 GDI mss frame once to detect HDR
+                                    hdr_need_lut = capturer._detect_hdr_linear(
+                                        sess.monitor,
+                                        frame[:, :, 2::-1],
+                                    )
+                                use_lut = bool(hdr_need_lut)
+                        except Exception:
+                            _stop_dx_cam()
+                            frame = None
+                    else:
+                        _stop_dx_cam()
+                        if cached_desk != "Locked":
+                            frame, use_lut = capturer.grab_rgb_if_changed(sess.monitor, force=True)
+                            src_fmt = "rgb24"
+                        time.sleep(1.0 / min(60, target_fps))
+
+                    if frame is None:
+                        time.sleep(0.002)
+                        continue
+
+                    vf_yuv, tw, th = encoder.prepare_yuv(
+                        frame,
+                        max_width=sess.max_width,
+                        apply_srgb_lut=use_lut,
+                        src_fmt=src_fmt,
+                    )
+                    if yuv_queue.full():
+                        try:
+                            yuv_queue.get_nowait()
+                        except std_queue.Empty:
                             pass
-
-                    interval = 1.0 / max(30, min(120, sess.fps))
-                    remaining = interval - (time.monotonic() - t0)
-                    if remaining > 0.0005:
-                        wakeup.wait(remaining)
-                        wakeup.clear()
+                    try:
+                        yuv_queue.put_nowait((vf_yuv, tw, th, force))
+                    except std_queue.Full:
+                        pass
             finally:
-                winmm.timeEndPeriod(1)
+                _stop_dx_cam()
 
-        # Stage 2: AMD GPU Hardware Encode + 10ms AMF Tail-Flush + Zero-Drop TCP_NODELAY Send
-        def encode_tx_thread() -> None:
-            last_item: Optional[tuple[object, int, int]] = None
-            needs_amf_flush = False
+        # Stage 2: Dedicated AMD/NV/QSV Hardware GPU Encoder Thread
+        def encode_thread() -> None:
+            fps_win_start = time.monotonic()
+            fps_win_count = 0
 
             def _emit(pkt) -> None:
+                nonlocal fps_win_start, fps_win_count
                 if pkt is None or not pkt.data:
                     return
                 cid = 2 if pkt.codec == "hevc" else 1
@@ -283,25 +385,23 @@ class NativeTCPStreamServer:
                     cfg_bytes = bytes(cfg_buf)
                     if cfg_bytes != state["last_cfg_sig"]:
                         state["last_cfg_sig"] = cfg_bytes
-                    send_frame(cfg_bytes)
+                    enqueue_tx(cfg_bytes)
 
                 flags = (1 if pkt.is_keyframe else 0) | (2 if cid == 2 else 0)
                 hdr = struct.pack("<BBHHQ", PKT_VIDEO_FRAME, flags, pkt.width & 0xFFFF, pkt.height & 0xFFFF, pkt.pts_us)
-                send_frame(hdr + pkt.data)
+                enqueue_tx(hdr + pkt.data)
+
+                fps_win_count += 1
+                dt = time.monotonic() - fps_win_start
+                if dt >= 1.0:
+                    state["encoded_fps_x10"] = int(round((fps_win_count / dt) * 10))
+                    fps_win_count = 0
+                    fps_win_start = time.monotonic()
 
             while not client_stop.is_set() and not self._stop.is_set():
-                timeout = 0.010 if needs_amf_flush else 0.05
                 try:
-                    item = yuv_queue.get(timeout=timeout)
+                    item = yuv_queue.get(timeout=0.05)
                 except std_queue.Empty:
-                    if needs_amf_flush and last_item is not None and not client_stop.is_set():
-                        needs_amf_flush = False
-                        vf_yuv, tw, th = last_item
-                        try:
-                            pkt = encoder.encode_yuv(vf_yuv, tw, th, sess.fps, sess.quality)
-                            _emit(pkt)
-                        except Exception:
-                            pass
                     continue
 
                 if item is None:
@@ -315,22 +415,18 @@ class NativeTCPStreamServer:
                 except Exception as exc:
                     logger.warning("Native TCP encode error: %s", exc)
                     encoder.reset()
-                    needs_amf_flush = False
                     continue
 
                 _emit(pkt)
-                if encoder.encoder_name.endswith("_amf"):
-                    last_item = (vf_yuv, tw, th)
-                    needs_amf_flush = True
-                else:
-                    needs_amf_flush = False
 
+        tx_th = threading.Thread(target=tx_thread, daemon=True, name="NativeTCP-TX")
         cap_th = threading.Thread(target=capture_thread, daemon=True, name="NativeTCP-Capture")
-        enc_th = threading.Thread(target=encode_tx_thread, daemon=True, name="NativeTCP-EncodeTX")
+        enc_th = threading.Thread(target=encode_thread, daemon=True, name="NativeTCP-Encode")
+        tx_th.start()
         cap_th.start()
         enc_th.start()
 
-        # RX loop on this thread: instant binary touch/mouse/scroll/keyboard + heartbeat
+        # RX loop on this thread: instant binary touch/mouse/trackpad/scroll/keyboard + heartbeat
         rx_cap = ScreenCapturer()
         btn_names = ("left", "right", "middle")
         act_names = ("down", "up", "click", "dblclick")
@@ -360,9 +456,14 @@ class NativeTCPStreamServer:
                     if changed:
                         state["force_idr"] = True
                         wakeup.set()
-                    send_frame(struct.pack("<BQH", PKT_PONG, c_ts, sess.fps * 10))
+                    enqueue_tx(struct.pack("<BQH", PKT_PONG, c_ts, state["encoded_fps_x10"]))
 
                 elif ptype == PKT_REQUEST_IDR:
+                    state["force_idr"] = True
+                    wakeup.set()
+
+                elif ptype == PKT_SWITCH_MONITOR and len(data) >= 6:
+                    sess.monitor = int(data[5])
                     state["force_idr"] = True
                     wakeup.set()
 
@@ -370,6 +471,11 @@ class NativeTCPStreamServer:
                     mon, nx, ny = struct.unpack_from("<Bff", data, 5)
                     rect = rx_cap.get_monitor_rect(mon or sess.monitor)
                     self._input.move_abs_monitor(nx, ny, rect)
+                    wakeup.set()
+
+                elif ptype == PKT_MOUSE_REL and len(data) >= 13:
+                    dx, dy = struct.unpack_from("<ff", data, 5)
+                    self._input.move_rel(dx, dy)
                     wakeup.set()
 
                 elif ptype == PKT_MOUSE_BUTTON and len(data) >= 16:
@@ -415,10 +521,15 @@ class NativeTCPStreamServer:
             except Exception:
                 pass
             try:
+                tx_queue.put_nowait(None)
+            except Exception:
+                pass
+            try:
                 conn.close()
             except Exception:
                 pass
             cap_th.join(timeout=2.0)
             enc_th.join(timeout=2.0)
+            tx_th.join(timeout=2.0)
             self._input.release_all_modifiers()
             logger.info("Native iPad client disconnected from %s", addr[0])

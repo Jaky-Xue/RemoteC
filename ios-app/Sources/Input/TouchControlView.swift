@@ -5,6 +5,39 @@ import UIKit
 enum SingleFingerMode: Equatable {
     case drag
     case scroll
+    case trackpad
+
+    var next: SingleFingerMode {
+        switch self {
+        case .drag: return .trackpad
+        case .trackpad: return .scroll
+        case .scroll: return .drag
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .drag: return "直触"
+        case .trackpad: return "触控板"
+        case .scroll: return "单指滚屏"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .drag: return "hand.point.up.left.fill"
+        case .trackpad: return "rectangle.and.hand.point.up.left.filled"
+        case .scroll: return "arrow.up.arrow.down"
+        }
+    }
+
+    var toastDesc: String {
+        switch self {
+        case .drag: return "直触模式：指哪点哪 · 拖选文件"
+        case .trackpad: return "触控板模式：相对滑动精准控制光标"
+        case .scroll: return "单指滚屏模式：单指上下流畅浏览"
+        }
+    }
 }
 
 struct NativeDesktopSurface: UIViewRepresentable {
@@ -57,6 +90,7 @@ final class DesktopTouchHostView: UIView {
 
     private let videoContainer = UIView()
     private var videoAspectSize = CGSize(width: 2880, height: 1800)
+    private var proMotionLink: CADisplayLink?
 
     // Zoom & pan state
     private var zoomScale: CGFloat = 1.0
@@ -126,6 +160,56 @@ final class DesktopTouchHostView: UIView {
         super.didMoveToWindow()
         if window != nil {
             becomeFirstResponder()
+            startProMotion120HzLock()
+        } else {
+            stopProMotion120HzLock()
+        }
+    }
+
+    private func startProMotion120HzLock() {
+        stopProMotion120HzLock()
+        let link = CADisplayLink(target: self, selector: #selector(onDisplayLinkTick))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        proMotionLink = link
+    }
+
+    private func stopProMotion120HzLock() {
+        proMotionLink?.invalidate()
+        proMotionLink = nil
+    }
+
+    @objc private func onDisplayLinkTick() {
+        // Keeps iPadOS ProMotion display scheduler locked at 120Hz during active remote streaming.
+    }
+
+    private func showTouchRipple(at pt: CGPoint, color: UIColor, doubleRing: Bool = false) {
+        let size: CGFloat = 34
+        let ring = CAShapeLayer()
+        ring.path = UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: size, height: size)).cgPath
+        ring.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+        ring.position = pt
+        ring.fillColor = color.withAlphaComponent(0.16).cgColor
+        ring.strokeColor = color.withAlphaComponent(0.9).cgColor
+        ring.lineWidth = doubleRing ? 2.6 : 1.8
+        layer.addSublayer(ring)
+
+        let scale = CABasicAnimation(keyPath: "transform.scale")
+        scale.fromValue = 0.45
+        scale.toValue = doubleRing ? 1.85 : 1.45
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1.0
+        fade.toValue = 0.0
+        let group = CAAnimationGroup()
+        group.animations = [scale, fade]
+        group.duration = 0.24
+        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        group.isRemovedOnCompletion = false
+        group.fillMode = .forwards
+        ring.add(group, forKey: "ripple")
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
+            ring.removeFromSuperlayer()
         }
     }
 
@@ -220,19 +304,25 @@ final class DesktopTouchHostView: UIView {
                 && hypot(pt.x - lastTapPt.x, pt.y - lastTapPt.y) <= 44
             snappedDoubleTap = isDoubleCandidate
 
-            if isDoubleCandidate, let snap = lastTapNorm {
-                transport.sendMouseAbs(nx: Float(snap.x), ny: Float(snap.y))
-            } else if let norm = pointToNormalized(pt) {
-                transport.sendMouseAbs(nx: Float(norm.x), ny: Float(norm.y))
+            if singleFingerMode != .trackpad {
+                if isDoubleCandidate, let snap = lastTapNorm {
+                    transport.sendMouseAbs(nx: Float(snap.x), ny: Float(snap.y))
+                } else if let norm = pointToNormalized(pt) {
+                    transport.sendMouseAbs(nx: Float(norm.x), ny: Float(norm.y))
+                }
             }
 
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.oneMoved, self.activeTouches.count == 1, !self.draggingLeft else { return }
                 self.longPressFired = true
-                if let norm = self.pointToNormalized(self.oneStartPt) {
+                if self.singleFingerMode == .trackpad {
+                    self.transport.sendMouseButton(.right, action: .click)
+                    self.showTouchRipple(at: self.oneStartPt, color: .systemOrange)
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                } else if let norm = self.pointToNormalized(self.oneStartPt) {
                     self.transport.sendMouseButton(.right, action: .click, nx: Float(norm.x), ny: Float(norm.y))
-                    let gen = UIImpactFeedbackGenerator(style: .medium)
-                    gen.impactOccurred()
+                    self.showTouchRipple(at: self.oneStartPt, color: .systemOrange)
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 }
             }
             longPressWorkItem = work
@@ -281,7 +371,18 @@ final class DesktopTouchHostView: UIView {
             let dy = pt.y - oneLastPt.y
             oneLastPt = pt
 
-            if hypot(pt.x - oneStartPt.x, pt.y - oneStartPt.y) > 10 {
+            if singleFingerMode == .trackpad {
+                if hypot(pt.x - oneStartPt.x, pt.y - oneStartPt.y) > 4 {
+                    if !oneMoved {
+                        oneMoved = true
+                        cancelLongPress()
+                    }
+                    // Precision accelerated relative pointer movement (like MacBook trackpad)
+                    let speed = hypot(dx, dy)
+                    let accel: CGFloat = speed > 14 ? 2.3 : (speed > 6 ? 1.65 : 1.15)
+                    transport.sendMouseRel(dx: Float(dx * accel), dy: Float(dy * accel))
+                }
+            } else if hypot(pt.x - oneStartPt.x, pt.y - oneStartPt.y) > 10 {
                 if !oneMoved {
                     oneMoved = true
                     cancelLongPress()
@@ -404,19 +505,28 @@ final class DesktopTouchHostView: UIView {
         } else if maxFingers >= 3 && !threeFired && elapsed < 0.30 {
             onToggleDock?()
         } else if maxFingers == 2 && !twoMoved && elapsed < 0.28 {
-            if let norm = pointToNormalized(twoStartMid) {
+            if singleFingerMode == .trackpad {
+                transport.sendMouseButton(.right, action: .click)
+                showTouchRipple(at: twoStartMid, color: .systemOrange)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else if let norm = pointToNormalized(twoStartMid) {
                 transport.sendMouseButton(.right, action: .click, nx: Float(norm.x), ny: Float(norm.y))
-                let gen = UIImpactFeedbackGenerator(style: .light)
-                gen.impactOccurred()
+                showTouchRipple(at: twoStartMid, color: .systemOrange)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
         } else if maxFingers == 1 && !oneMoved && !longPressFired {
-            if snappedDoubleTap, let snap = lastTapNorm {
+            if singleFingerMode == .trackpad {
+                transport.sendMouseButton(.left, action: .click)
+                showTouchRipple(at: oneStartPt, color: .systemBlue)
+            } else if snappedDoubleTap, let snap = lastTapNorm {
                 transport.sendMouseButton(.left, action: .click, nx: Float(snap.x), ny: Float(snap.y))
+                showTouchRipple(at: oneStartPt, color: .systemCyan, doubleRing: true)
                 lastTapTime = 0
                 lastTapNorm = nil
                 snappedDoubleTap = false
             } else if let norm = pointToNormalized(oneStartPt) {
                 transport.sendMouseButton(.left, action: .click, nx: Float(norm.x), ny: Float(norm.y))
+                showTouchRipple(at: oneStartPt, color: .systemBlue)
                 lastTapTime = now
                 lastTapPt = oneStartPt
                 lastTapNorm = norm

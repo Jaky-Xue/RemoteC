@@ -219,13 +219,21 @@ class H264StreamEncoder:
             return _even(int(round(src_w * scale))), _even(int(round(src_h * scale)))
         return _even(src_w), _even(src_h)
 
-    def _ensure_graph(self, src_w: int, src_h: int, dst_w: int, dst_h: int, apply_srgb_lut: bool) -> None:
-        sig = (src_w, src_h, dst_w, dst_h, apply_srgb_lut)
+    def _ensure_graph(
+        self,
+        src_w: int,
+        src_h: int,
+        dst_w: int,
+        dst_h: int,
+        apply_srgb_lut: bool,
+        src_fmt: str = "rgb24",
+    ) -> None:
+        sig = (src_w, src_h, dst_w, dst_h, apply_srgb_lut, src_fmt)
         if self._graph is not None and self._graph_sig == sig:
             return
 
         g = av.filter.Graph()
-        src = g.add_buffer(width=src_w, height=src_h, format="rgb24", time_base="1/120")
+        src = g.add_buffer(width=src_w, height=src_h, format=src_fmt, time_base="1/120")
         node = src
 
         if src_w != dst_w or src_h != dst_h:
@@ -239,7 +247,7 @@ class H264StreamEncoder:
             node = lut
 
         cmat = g.add("scale", "in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv")
-        pf = g.add("format", "yuv420p")
+        pf = g.add("format", "nv12")
         sink = g.add("buffersink")
         node.link_to(cmat)
         cmat.link_to(pf)
@@ -253,17 +261,18 @@ class H264StreamEncoder:
 
     def prepare_yuv(
         self,
-        rgb: np.ndarray,
+        frame: np.ndarray,
         max_width: int = 0,
         apply_srgb_lut: bool = False,
+        src_fmt: str = "rgb24",
     ) -> tuple[object, int, int]:
-        src_h, src_w = rgb.shape[:2]
+        src_h, src_w = frame.shape[:2]
         tw, th = self.compute_target_size(src_w, src_h, max_width)
-        self._ensure_graph(src_w, src_h, tw, th, apply_srgb_lut)
+        self._ensure_graph(src_w, src_h, tw, th, apply_srgb_lut, src_fmt=src_fmt)
         assert self._graph_src is not None and self._graph_sink is not None
 
-        contig = rgb if rgb.flags["C_CONTIGUOUS"] else np.ascontiguousarray(rgb)
-        vf = av.VideoFrame.from_ndarray(contig, format="rgb24")
+        contig = frame if frame.flags["C_CONTIGUOUS"] else np.ascontiguousarray(frame)
+        vf = av.VideoFrame.from_ndarray(contig, format=src_fmt)
         self._graph_src.push(vf)
         vf_yuv = self._graph_sink.pull()
         return vf_yuv, tw, th
@@ -288,13 +297,14 @@ class H264StreamEncoder:
         crf = self.quality_to_crf(q_clamped)
         gop = str(fps_clamped * 2)
 
+        amf_quality = "speed" if fps_clamped >= 90 else "balanced"
         hevc_candidates = [
-            ("hevc", "hevc_amf", {"usage": "ultralowlatency", "quality": "balanced", "rc": "cbr", "g": gop, "aud": "0"}),
+            ("hevc", "hevc_amf", {"usage": "ultralowlatency", "quality": amf_quality, "rc": "cbr", "g": gop, "aud": "0"}),
             ("hevc", "hevc_nvenc", {"preset": "p1", "tune": "ull", "rc": "cbr", "zerolatency": "1", "g": gop}),
             ("hevc", "hevc_qsv", {"preset": "veryfast", "look_ahead": "0", "g": gop}),
         ]
         h264_candidates = [
-            ("h264", "h264_amf", {"usage": "ultralowlatency", "quality": "balanced", "rc": "cbr", "g": gop, "aud": "0"}),
+            ("h264", "h264_amf", {"usage": "ultralowlatency", "quality": amf_quality, "rc": "cbr", "g": gop, "aud": "0"}),
             ("h264", "h264_nvenc", {"preset": "p1", "tune": "ull", "rc": "cbr", "zerolatency": "1", "g": gop}),
             ("h264", "h264_qsv", {"preset": "veryfast", "look_ahead": "0", "g": gop}),
             (
@@ -322,7 +332,7 @@ class H264StreamEncoder:
                 ctx = av.CodecContext.create(cname, "w")
                 ctx.width = tw
                 ctx.height = th
-                ctx.pix_fmt = "yuv420p"
+                ctx.pix_fmt = "nv12"
                 ctx.time_base = Fraction(1, fps_clamped)
                 ctx.framerate = Fraction(fps_clamped, 1)
                 ctx.bit_rate = bitrate

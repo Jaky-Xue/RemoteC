@@ -2,13 +2,15 @@ import Foundation
 import Network
 import UIKit
 
-/// Zero-drop raw binary TCP_NODELAY streaming transport (port 8767) using Apple Network.framework.
-/// Delivers complete, unbroken HEVC/H.264 frames directly into AVSampleBufferDisplayLayer at 60-120FPS
-/// with ZERO dropped Wi-Fi slices, ZERO frozen screens, and <2ms interactive input latency.
+/// High-throughput zero-drop binary TCP_NODELAY 120FPS transport (port 8767).
+/// Uses a pipelined 256KB streaming chunk reader with an in-memory parse buffer
+/// (zero per-frame GCD hops!) feeding complete HEVC/H.264 frames directly into VideoToolbox.
 final class UDPTransport: ObservableObject {
     @Published var isConnected = false
     @Published var fps: Int = 0
+    @Published var serverFps: Int = 0
     @Published var rttMs: Int = 0
+    @Published var bitrateMbps: Double = 0
     @Published var videoWidth: Int = 0
     @Published var videoHeight: Int = 0
     @Published var activeCodecLabel: String = "HEVC"
@@ -30,8 +32,13 @@ final class UDPTransport: ObservableObject {
     private var statsTimer: DispatchSourceTimer?
     private var fgObserver: NSObjectProtocol?
 
+    // Streaming receive buffer (parsed in tight loop with O(1) read cursor)
+    private var rxBuffer = Data()
+    private var rxReadOffset = 0
+
     private var lastIdrRequestTime: CFAbsoluteTime = 0
     private var framesInWindow = 0
+    private var bytesInWindow: Int64 = 0
     private var stopped = false
 
     init(session: ActiveConnection) {
@@ -68,6 +75,8 @@ final class UDPTransport: ObservableObject {
 
     private func openConnection() {
         guard !stopped else { return }
+        rxBuffer.removeAll(keepingCapacity: true)
+        rxReadOffset = 0
 
         let tcpOpts = NWProtocolTCP.Options()
         tcpOpts.noDelay = true
@@ -85,11 +94,11 @@ final class UDPTransport: ObservableObject {
             case .ready:
                 DispatchQueue.main.async { self.isConnected = true }
                 self.sendHello()
-                self.readNextFrameHeader()
+                self.readNextChunk()
             case .failed, .cancelled:
                 DispatchQueue.main.async { self.isConnected = false }
                 if !self.stopped {
-                    self.rxQueue.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                    self.rxQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                         self?.openConnection()
                     }
                 }
@@ -114,7 +123,11 @@ final class UDPTransport: ObservableObject {
         connection?.cancel()
         connection = nil
         renderer.flushAndReset()
-        DispatchQueue.main.async { self.isConnected = false }
+        DispatchQueue.main.async {
+            self.isConnected = false
+            self.fps = 0
+            self.bitrateMbps = 0
+        }
     }
 
     func updateStreamConfig(codec: VideoCodecChoice, maxWidth: Int, fps: Int, quality: Int) {
@@ -127,6 +140,10 @@ final class UDPTransport: ObservableObject {
         }
         sendHello()
         requestKeyframeThrottled(force: true)
+    }
+
+    func switchMonitor(_ monitorIndex: UInt8) {
+        sendFramed(RCProtocol.buildSwitchMonitor(sessionId: sessionId, monitor: monitorIndex))
     }
 
     private func startTimers() {
@@ -143,9 +160,13 @@ final class UDPTransport: ObservableObject {
         st.setEventHandler { [weak self] in
             guard let self else { return }
             let count = self.framesInWindow
+            let bytes = self.bytesInWindow
             self.framesInWindow = 0
+            self.bytesInWindow = 0
+            let mbps = Double(bytes * 8) / 1_000_000.0
             DispatchQueue.main.async {
                 self.fps = count
+                self.bitrateMbps = mbps
             }
         }
         st.resume()
@@ -174,7 +195,6 @@ final class UDPTransport: ObservableObject {
         sendFramed(RCProtocol.buildRequestIDR(sessionId: sessionId))
     }
 
-    /// Length-prefixed binary framing: [4B LE payload_len][payload]
     private func sendFramed(_ payload: Data) {
         var framed = Data(capacity: 4 + payload.count)
         framed.appendLE(UInt32(payload.count))
@@ -188,6 +208,10 @@ final class UDPTransport: ObservableObject {
 
     func sendMouseAbs(nx: Float, ny: Float, monitor: UInt8 = 1) {
         sendFramed(RCProtocol.buildMouseAbs(sessionId: sessionId, monitor: monitor, nx: nx, ny: ny))
+    }
+
+    func sendMouseRel(dx: Float, dy: Float) {
+        sendFramed(RCProtocol.buildMouseRel(sessionId: sessionId, dx: dx, dy: dy))
     }
 
     func sendMouseButton(_ button: MouseButton, action: MouseAction, nx: Float = -1, ny: Float = -1, monitor: UInt8 = 1) {
@@ -211,34 +235,53 @@ final class UDPTransport: ObservableObject {
         sendFramed(RCProtocol.buildUnicodeText(sessionId: sessionId, text: text))
     }
 
-    // MARK: - Zero-Drop Length-Prefixed TCP Frame Reader
+    // MARK: - High-Throughput 256KB Pipelined Chunk Reader
 
-    private func readNextFrameHeader() {
-        connection?.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] data, _, isComplete, error in
+    private func readNextChunk() {
+        connection?.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
             guard let self else { return }
-            if let data, data.count == 4 {
-                let len = Int(data.readLE(UInt32.self, at: 0))
-                if len > 0 && len <= 4_000_000 {
-                    self.readFrameBody(length: len)
-                    return
-                }
+            if let data, !data.isEmpty {
+                self.bytesInWindow += Int64(data.count)
+                self.rxBuffer.append(data)
+                self.drainCompleteFrames()
             }
             if isComplete || error != nil {
                 self.connection?.cancel()
+                return
+            }
+            if !self.stopped {
+                self.readNextChunk()
             }
         }
     }
 
-    private func readFrameBody(length: Int) {
-        connection?.receive(minimumIncompleteLength: length, maximumLength: length) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
-            if let data, data.count == length {
-                self.handleMessage(data)
-                self.readNextFrameHeader()
+    private func drainCompleteFrames() {
+        while rxBuffer.count - rxReadOffset >= 4 {
+            let msgLen = Int(rxBuffer.readLE(UInt32.self, at: rxReadOffset))
+            if msgLen <= 0 || msgLen > 6_000_000 {
+                // Framing desync safety
+                connection?.cancel()
                 return
             }
-            if isComplete || error != nil {
-                self.connection?.cancel()
+            let totalNeeded = 4 + msgLen
+            guard rxBuffer.count - rxReadOffset >= totalNeeded else {
+                break
+            }
+            let bodyStart = rxReadOffset + 4
+            let bodyEnd = bodyStart + msgLen
+            let msg = rxBuffer.subdata(in: bodyStart..<bodyEnd)
+            rxReadOffset = bodyEnd
+            handleMessage(msg)
+        }
+
+        // Compact buffer periodically in O(1) amortized time
+        if rxReadOffset > 0 {
+            if rxReadOffset == rxBuffer.count {
+                rxBuffer.removeAll(keepingCapacity: true)
+                rxReadOffset = 0
+            } else if rxReadOffset >= 131_072 {
+                rxBuffer.removeSubrange(0..<rxReadOffset)
+                rxReadOffset = 0
             }
         }
     }
@@ -248,10 +291,12 @@ final class UDPTransport: ObservableObject {
 
         if first == RCPacketType.pong.rawValue, data.count >= 11 {
             let echoedUs = data.readLE(UInt64.self, at: 1)
+            let srvFpsX10 = Int(data.readLE(UInt16.self, at: 9))
             let nowUs = UInt64(CFAbsoluteTimeGetCurrent() * 1_000_000)
-            if nowUs >= echoedUs {
-                let rtt = max(1, Int((nowUs - echoedUs) / 1000))
-                DispatchQueue.main.async { self.rttMs = rtt }
+            let rtt = nowUs >= echoedUs ? max(1, Int((nowUs - echoedUs) / 1000)) : 1
+            DispatchQueue.main.async {
+                self.rttMs = rtt
+                self.serverFps = srvFpsX10 / 10
             }
             return
         }

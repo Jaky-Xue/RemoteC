@@ -1,7 +1,7 @@
 import SwiftUI
 
 private enum StreamUITheme {
-    static let glassDark = Color(red: 0.045, green: 0.068, blue: 0.130).opacity(0.82)
+    static let glassDark = Color(red: 0.045, green: 0.068, blue: 0.130).opacity(0.84)
     static let cardDark = Color(red: 0.075, green: 0.108, blue: 0.195)
     static let sheetBg = Color(red: 0.032, green: 0.048, blue: 0.095)
     static let brandStart = Color(red: 0.024, green: 0.529, blue: 0.996)
@@ -18,11 +18,16 @@ struct StreamView: View {
     let onDisconnect: () -> Void
 
     @StateObject private var transport: UDPTransport
+    @StateObject private var audioPlayer = AudioStreamPlayer()
 
     @State private var dockCollapsed = false
+    @State private var showTelemetryHUD = false
     @State private var singleFingerMode: SingleFingerMode = .drag
     @State private var showKeyboard = false
     @State private var showShortcuts = false
+    @State private var showCamera = false
+    @State private var showSystemControls = false
+    @State private var showFileManager = false
     @State private var showSettings = false
 
     @State private var zoomScale: CGFloat = 1.0
@@ -49,7 +54,7 @@ struct StreamView: View {
 
     var body: some View {
         ZStack {
-            // Edge-to-edge full-screen hardware decoded desktop
+            // Edge-to-edge full-screen ProMotion 120Hz hardware decoded desktop
             NativeDesktopSurface(
                 transport: transport,
                 singleFingerMode: singleFingerMode,
@@ -62,7 +67,7 @@ struct StreamView: View {
             )
             .ignoresSafeArea()
 
-            // Floating Dynamic-Island style top toolbar
+            // Floating Dynamic-Island style Pro Control Dock
             VStack(spacing: 10) {
                 if dockCollapsed {
                     HStack {
@@ -81,9 +86,9 @@ struct StreamView: View {
                                     .fill(transport.isConnected ? Color.green : Color.orange)
                                     .frame(width: 6, height: 6)
                                 if transport.fps > 0 {
-                                    Text("\(transport.fps)")
+                                    Text("\(transport.fps) FPS")
                                         .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(.white.opacity(0.9))
+                                        .foregroundStyle(.white.opacity(0.92))
                                 }
                             }
                             .padding(.horizontal, 10)
@@ -92,68 +97,123 @@ struct StreamView: View {
                             .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
                             .shadow(color: .black.opacity(0.35), radius: 12, x: 0, y: 6)
                         }
-                        .opacity(0.78)
+                        .opacity(0.8)
                         .padding(.trailing, 14)
                     }
                 } else {
-                    HStack(spacing: 5) {
-                        // Mini RC brand + live FPS indicator
-                        HStack(spacing: 6) {
-                            Image("BrandIcon")
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 22, height: 22)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            // Brand + Live FPS/RTT pill (tap to toggle floating Pro HUD)
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) { showTelemetryHUD.toggle() }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image("BrandIcon")
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 22, height: 22)
 
-                            VStack(alignment: .leading, spacing: 0) {
-                                Text("\(transport.fps > 0 ? "\(transport.fps) FPS" : "连接中")")
-                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(.white)
-                                Text("\(transport.rttMs > 0 ? "\(transport.rttMs)ms" : "--") · \(transport.activeCodecLabel)")
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Color.white.opacity(0.62))
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        Text(transport.fps > 0 ? "\(transport.fps) FPS" : "连接中")
+                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(transport.fps >= 58 ? Color.green : Color.white)
+                                        Text("\(transport.rttMs > 0 ? "\(transport.rttMs)ms" : "--") · \(transport.activeCodecLabel)")
+                                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(Color.white.opacity(0.65))
+                                    }
+                                }
+                                .padding(.leading, 6)
+                                .padding(.trailing, 8)
+                            }
+                            .buttonStyle(.plain)
+
+                            Divider()
+                                .frame(height: 20)
+                                .overlay(Color.white.opacity(0.14))
+
+                            // 3-way Touch Mode: Direct Touch -> Trackpad -> 1-Finger Scroll
+                            dockButton(
+                                icon: singleFingerMode.icon,
+                                title: singleFingerMode.label,
+                                active: singleFingerMode != .drag
+                            ) {
+                                singleFingerMode = singleFingerMode.next
+                                showToast(singleFingerMode.toastDesc)
+                            }
+
+                            // Live PC Webcam
+                            dockButton(icon: "video.fill", title: "摄像头", active: showCamera) {
+                                showCamera = true
+                            }
+
+                            // Live PC System Audio Toggle
+                            dockButton(
+                                icon: audioPlayer.isPlaying ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                                title: nil,
+                                active: audioPlayer.isPlaying
+                            ) {
+                                audioPlayer.toggle(connection: session)
+                                showToast(audioPlayer.isPlaying ? "已开启电脑实时音频" : "已静音电脑音频")
+                            }
+
+                            // Keyboard
+                            dockButton(icon: "keyboard.fill", title: "键盘", active: showKeyboard) {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    showKeyboard.toggle()
+                                }
+                            }
+
+                            // Windows Shortcuts
+                            dockButton(icon: "command", title: "快捷键", active: showShortcuts) {
+                                showShortcuts = true
+                            }
+
+                            // System Controls (Lock/Unlock/Volume/Clipboard/Monitors)
+                            dockButton(icon: "bolt.shield.fill", title: "系统", active: showSystemControls) {
+                                showSystemControls = true
+                            }
+
+                            // Bidirectional File Manager
+                            dockButton(icon: "folder.fill", title: "文件", active: showFileManager) {
+                                showFileManager = true
+                            }
+
+                            // Stream Quality Settings
+                            dockButton(icon: "slider.horizontal.3", title: nil, active: showSettings) {
+                                showSettings = true
+                            }
+
+                            // Collapse
+                            dockButton(icon: "chevron.up", title: nil, active: false) {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                    dockCollapsed = true
+                                }
                             }
                         }
-                        .padding(.leading, 6)
-                        .padding(.trailing, 8)
-
-                        Divider()
-                            .frame(height: 20)
-                            .overlay(Color.white.opacity(0.14))
-
-                        dockButton(
-                            icon: singleFingerMode == .scroll ? "arrow.up.arrow.down" : "hand.point.up.left.fill",
-                            title: singleFingerMode == .scroll ? "滚屏" : "拖拽",
-                            active: singleFingerMode == .scroll
-                        ) {
-                            singleFingerMode = singleFingerMode == .drag ? .scroll : .drag
-                            showToast(singleFingerMode == .scroll ? "已切换为单指滚屏模式" : "已切换为单指拖拽模式")
-                        }
-
-                        dockButton(icon: "keyboard.fill", title: "键盘", active: showKeyboard) {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                showKeyboard.toggle()
-                            }
-                        }
-
-                        dockButton(icon: "command", title: "快捷键", active: showShortcuts) {
-                            showShortcuts = true
-                        }
-
-                        dockButton(icon: "slider.horizontal.3", title: nil, active: showSettings) {
-                            showSettings = true
-                        }
-
-                        dockButton(icon: "chevron.up", title: nil, active: false) {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                                dockCollapsed = true
-                            }
-                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(StreamUITheme.glassDark, in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.45), radius: 18, x: 0, y: 8)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .background(StreamUITheme.glassDark, in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
-                    .shadow(color: .black.opacity(0.45), radius: 18, x: 0, y: 8)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 12)
+                }
+
+                // Optional Moonlight-style Pro Telemetry HUD Overlay
+                if showTelemetryHUD {
+                    HStack(spacing: 12) {
+                        hudMetric("FPS", "\(transport.fps)", color: transport.fps >= 58 ? .green : .orange)
+                        hudMetric("RTT", "\(transport.rttMs)ms", color: .cyan)
+                        hudMetric("码率", String(format: "%.1f Mbps", transport.bitrateMbps), color: .white)
+                        hudMetric("画质", "\(transport.videoWidth)×\(transport.videoHeight)", color: .white)
+                        hudMetric("解码", "\(transport.activeCodecLabel) 硬解", color: .green)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.black.opacity(0.68), in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
+                    .allowsHitTesting(false)
                 }
 
                 if zoomScale > 1.05 {
@@ -187,7 +247,7 @@ struct StreamView: View {
             }
             .padding(.top, 10)
 
-            // Subtle Frosted Toast
+            // Frosted Toast
             if let toast = toastText {
                 VStack {
                     Spacer()
@@ -213,7 +273,20 @@ struct StreamView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            audioPlayer.stop()
             transport.stop()
+        }
+        .sheet(isPresented: $showCamera) {
+            CameraSheet(connection: session, onToast: showToast)
+                .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showSystemControls) {
+            SystemControlSheet(connection: session, transport: transport, onToast: showToast)
+                .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showFileManager) {
+            FileManagerSheet(connection: session, onToast: showToast)
+                .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showShortcuts) {
             ShortcutsSheet(transport: transport, onToast: showToast)
@@ -228,6 +301,7 @@ struct StreamView: View {
                 quality: $selectedQuality,
                 naturalScroll: $naturalScroll,
                 scrollSensitivity: $scrollSensitivity,
+                showTelemetryHUD: $showTelemetryHUD,
                 onApply: {
                     transport.updateStreamConfig(
                         codec: selectedCodec,
@@ -239,6 +313,7 @@ struct StreamView: View {
                 },
                 onDisconnect: {
                     showSettings = false
+                    audioPlayer.stop()
                     transport.stop()
                     onDisconnect()
                 }
@@ -247,15 +322,26 @@ struct StreamView: View {
         }
     }
 
+    private func hudMetric(_ label: String, _ value: String, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.5))
+            Text(value)
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundStyle(color)
+        }
+    }
+
     private func dockButton(icon: String, title: String?, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 13, weight: .semibold))
                 if let title {
-                    Text(title).font(.system(size: 12.5, weight: .semibold))
+                    Text(title).font(.system(size: 12, weight: .semibold))
                 }
             }
-            .padding(.horizontal, title == nil ? 10 : 12)
+            .padding(.horizontal, title == nil ? 10 : 11)
             .padding(.vertical, 8)
             .background(
                 active
@@ -272,7 +358,7 @@ struct StreamView: View {
         withAnimation(.easeInOut(duration: 0.16)) {
             toastText = msg
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
             if toastText == msg {
                 withAnimation(.easeInOut(duration: 0.2)) { toastText = nil }
             }
@@ -494,6 +580,7 @@ private struct StreamSettingsSheet: View {
     @Binding var quality: Int
     @Binding var naturalScroll: Bool
     @Binding var scrollSensitivity: CGFloat
+    @Binding var showTelemetryHUD: Bool
     let onApply: () -> Void
     let onDisconnect: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -506,9 +593,9 @@ private struct StreamSettingsSheet: View {
                     VStack(spacing: 16) {
                         // Telemetry grid
                         HStack(spacing: 10) {
-                            telemetryTile(label: "实时帧率", value: "\(transport.fps) FPS", accent: .green)
+                            telemetryTile(label: "实时帧率", value: "\(transport.fps) FPS", accent: transport.fps >= 58 ? .green : .orange)
                             telemetryTile(label: "通道延迟", value: "\(transport.rttMs) ms", accent: StreamUITheme.brandStart)
-                            telemetryTile(label: "分辨率", value: "\(transport.videoWidth)×\(transport.videoHeight)", accent: .white)
+                            telemetryTile(label: "实时码率", value: String(format: "%.1f Mbps", transport.bitrateMbps), accent: .cyan)
                         }
 
                         // Stream quality card
@@ -579,11 +666,14 @@ private struct StreamSettingsSheet: View {
                         .background(StreamUITheme.cardDark, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
 
-                        // Touch preferences card
+                        // Touch & HUD preferences card
                         VStack(alignment: .leading, spacing: 14) {
-                            Text("触控与滚屏偏好")
+                            Text("触控与性能监视器")
                                 .font(.headline)
                                 .foregroundStyle(.white)
+
+                            Toggle("常显悬浮性能监视器 (FPS / 延迟 / 码率)", isOn: $showTelemetryHUD)
+                                .tint(StreamUITheme.brandStart)
 
                             Toggle("自然滚动方向（手指上推向上滚动）", isOn: $naturalScroll)
                                 .tint(StreamUITheme.brandStart)
@@ -632,7 +722,7 @@ private struct StreamSettingsSheet: View {
                     .padding(18)
                 }
             }
-            .navigationTitle("控制中心")
+            .navigationTitle("画质与控制设置")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } }
             }

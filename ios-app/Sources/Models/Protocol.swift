@@ -7,16 +7,18 @@ enum RCPacketType: UInt8 {
     case videoSlice  = 0x02
     case videoFrame  = 0x03
 
-    case hello       = 0x10
-    case pong        = 0x11
-    case requestIDR  = 0x12
+    case hello         = 0x10
+    case pong          = 0x11
+    case requestIDR    = 0x12
+    case switchMonitor = 0x13
 
-    case mouseAbs    = 0x20
-    case mouseButton = 0x21
-    case mouseWheel  = 0x22
-    case key         = 0x23
-    case hotkey      = 0x24
-    case unicodeText = 0x25
+    case mouseAbs      = 0x20
+    case mouseButton   = 0x21
+    case mouseWheel    = 0x22
+    case key           = 0x23
+    case hotkey        = 0x24
+    case unicodeText   = 0x25
+    case mouseRel      = 0x26
 }
 
 enum MouseButton: UInt8 {
@@ -81,6 +83,23 @@ enum RCProtocol {
         var data = Data(capacity: 5)
         data.append(RCPacketType.requestIDR.rawValue)
         data.appendLE(sessionId)
+        return data
+    }
+
+    static func buildSwitchMonitor(sessionId: UInt32, monitor: UInt8) -> Data {
+        var data = Data(capacity: 6)
+        data.append(RCPacketType.switchMonitor.rawValue)
+        data.appendLE(sessionId)
+        data.append(monitor)
+        return data
+    }
+
+    static func buildMouseRel(sessionId: UInt32, dx: Float, dy: Float) -> Data {
+        var data = Data(capacity: 13)
+        data.append(RCPacketType.mouseRel.rawValue)
+        data.appendLE(sessionId)
+        data.appendLE(dx)
+        data.appendLE(dy)
         return data
     }
 
